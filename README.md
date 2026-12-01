@@ -1,57 +1,70 @@
 # Sales Rep Tracker
 
-A Laravel 13 service that ingests, processes and queries daily GPS logs for field sales representatives.
+A Laravel 13 service that ingests, processes and queries the GPS logs that field sales representatives' company phones record during their working shift.
 
-It answers two questions:
+- **Stop Report**: places where a rep stayed within 50 m for 15 minutes or longer on a given day.
+- **Zone Report**: which reps entered a polygon on a given day, and an **estimate** of the time each spent inside it.
+- **Day view**: a timeline of stops and movements next to the track on a Leaflet + OpenStreetMap map (no API key needed).
 
-1. **Stop Report**: where did a rep stay put (moved less than 50 m) for 15 minutes or longer on a given day?
-2. **Zone Report**: which reps entered a given area on a given day, and how long did each spend inside it?
-
-It also includes a **day view** page: a timeline of the rep's stops and movements next to their track on a Leaflet + OpenStreetMap map (no API key needed).
+Everything is restricted to the configured **working shift** (default 09:00 inclusive to 17:00 exclusive, business timezone). Uploads come from **authenticated devices**, and reports are available only to **authenticated managers**, for their own team.
 
 ---
 
 ## Contents
 
-- [Quick start](#quick-start)
+- [Quick start (local)](#quick-start-local)
+- [Authentication & authorization](#authentication--authorization)
+- [Working shift](#working-shift)
 - [API](#api)
 - [Architecture](#architecture)
-- [Continuous tracking vs. storage optimisation](#continuous-tracking-vs-storage-optimisation)
-- [Algorithms](#algorithms)
+- [Consistency: uploads vs. processing](#consistency-uploads-vs-processing)
+- [Storage and performance (what is and isn't saved)](#storage-and-performance-what-is-and-isnt-saved)
+- [Algorithms and estimation limits](#algorithms-and-estimation-limits)
 - [Configuration](#configuration)
 - [Testing](#testing)
 - [Assumptions](#assumptions)
-- [Production notes & next steps](#production-notes--next-steps)
+- [Known limitations](#known-limitations)
 
 ---
 
-## Quick start
+## Quick start (local)
 
 ### Requirements
 
 - PHP **8.3+** with the extensions `pdo_sqlite` (or `pdo_pgsql`), `mbstring`, `openssl`, `fileinfo`, `curl`, `zip`
 - Composer 2
-- No Node build step is needed. The UI uses plain Blade, and Leaflet loads from a CDN.
+- No Node build step is needed. The UI is plain Blade, and Leaflet loads from a CDN.
 
-### Setup
+### 1. Install
 
 ```bash
 git clone <repo-url> sales-rep-tracker
 cd sales-rep-tracker
 composer install
-cp .env.example .env
+cp .env.example .env            # PowerShell: Copy-Item .env.example .env
 php artisan key:generate
-
-# SQLite (zero config)
-touch database/database.sqlite          # PowerShell: New-Item database/database.sqlite
-php artisan migrate --seed
-
-php artisan serve
 ```
 
-Open <http://127.0.0.1:8000>. The seeder creates **5 reps with two days of realistic tracks** (yesterday and today until now, one ping every 30 seconds). Yesterday is already processed into summaries; today is served live from raw pings.
+Optionally set a password for the demo manager in your **local** `.env` (never commit it):
 
-### Using PostgreSQL instead
+```dotenv
+DEMO_MANAGER_PASSWORD=choose-a-local-password
+```
+
+If it is left empty, the seeder generates a random password and prints it once.
+
+### 2. Database
+
+SQLite (zero config):
+
+```bash
+touch database/database.sqlite   # PowerShell: New-Item database/database.sqlite
+php artisan migrate --seed
+```
+
+The seeder creates the demo manager `manager@example.com`, five reps on that manager's team, and two days of realistic 09:00–17:00 tracks (yesterday, plus today until now). Yesterday is processed into summaries; today is served live from raw pings.
+
+To use PostgreSQL instead, set the connection in `.env` (the code uses only portable query-builder features):
 
 ```dotenv
 DB_CONNECTION=pgsql
@@ -59,96 +72,93 @@ DB_HOST=127.0.0.1
 DB_PORT=5432
 DB_DATABASE=sales_rep_tracker
 DB_USERNAME=postgres
-DB_PASSWORD=secret
+DB_PASSWORD=your-local-password
 ```
 
-The code only uses portable query-builder features, so it runs unchanged on SQLite, PostgreSQL and MySQL.
+### 3. Run the processes
 
-### Background work
+Run these in three terminals:
 
 ```bash
-php artisan queue:work         # rebuilds days that received late (offline) uploads
-php artisan schedule:work      # runs nightly processing at 00:30 in the business timezone
-php artisan tracking:process-day 2026-11-30   # process a day manually (defaults to yesterday)
+php artisan serve          # web + API on http://127.0.0.1:8000
+php artisan queue:work     # REQUIRED: rebuilds summaries after late or concurrent uploads
+php artisan schedule:work  # REQUIRED: nightly processing (00:30) + stale-day sweep (every 5 min)
 ```
+
+In production, run `queue:work` under a process supervisor and call `php artisan schedule:run` every minute from cron. Without a queue worker, uploads are still stored and reports stay correct (outdated days are computed live from raw pings), but summaries are not rebuilt until a worker runs.
+
+### 4. Preview
+
+1. Open <http://127.0.0.1:8000> and sign in as `manager@example.com` with the password from step 1, or the one the seeder printed.
+2. Click **View day** for a rep to see the timeline and map.
+
+To call the API, issue tokens. Each token is printed once, so store it securely:
+
+```bash
+php artisan tracking:issue-manager-token manager@example.com          # reports token
+php artisan tracking:register-device REP-0001 PHONE-0001 --name="Galaxy A15"  # device upload token
+```
+
+```bash
+curl -H "Authorization: Bearer <reports-token>" -H "Accept: application/json" \
+  "http://127.0.0.1:8000/api/v1/sales-reps/1/stops?date=2026-11-30"
+```
+
+### Admin commands
+
+| Command | Purpose |
+|---|---|
+| `tracking:create-manager {email} [--name=] [--assign=REP-0001 --assign=REP-0002]` | Create or promote a manager. Prints a generated password once and assigns reps to their team. |
+| `tracking:issue-manager-token {email}` | Issue a read-only reports token (`reports:read`) |
+| `tracking:register-device {employee_code} {identifier} [--name=]` | Assign a phone to a rep and issue its upload token (`locations:write`). Revokes the device's previous tokens; re-running with another employee code reassigns the phone. |
+| `tracking:process-day [Y-m-d] [--rep=ID]` | Build summaries for a day (default: yesterday) |
+| `tracking:rebuild-stale` | Queue rebuilds for every outdated or never-built past day (also scheduled every 5 minutes) |
+
+---
+
+## Authentication & authorization
+
+Authentication uses **Laravel Sanctum**, the only dependency added (`laravel/sanctum` ^4.5, first-party). It provides hashed, revocable personal access tokens with abilities, which fits both machine clients (phones) and manager API clients without OAuth. Its `personal_access_tokens` migration is included.
+
+| Actor | How it authenticates | What it can do |
+|---|---|---|
+| **Device** (company phone, `devices` table, assigned to exactly one rep) | Bearer token with ability `locations:write` | `POST /api/v1/locations` only. **The rep is always derived from the device's assignment**, and any `sales_rep_id` in the payload is ignored. |
+| **Manager** (`users.is_manager = true`) | Session login for the web pages; bearer token with ability `reports:read` for the API | Read reports and pages **for reps on their own team** (`sales_reps.manager_id`) |
+| Any other user | – | Nothing (403) |
+
+The rules are enforced by route middleware (`auth:sanctum` / `auth`, Sanctum `abilities:`) and `App\Policies\SalesRepPolicy`:
+- No or invalid token → `401` (API). Unauthenticated page requests → redirect to `/login`.
+- A device token on a report endpoint → `403`. A manager token on the upload endpoint → `403`.
+- A non-manager user → `403`.
+- A rep on **another manager's team** → `404`, so a manager cannot discover reps outside their team.
+- The Zone Report only ever considers the signed-in manager's reps.
+- Login is rate-limited (5 per minute per email and IP). Uploads are limited to 120 requests per minute per device.
+
+**Secrets:** `.env` is git-ignored. Tokens and generated passwords are printed once and stored only as hashes. Nothing secret is seeded into source control. Revoking a device is `$device->tokens()->delete()`, or simply re-running `tracking:register-device`.
+
+---
+
+## Working shift
+
+- **Window:** `TRACKING_SHIFT_START` (inclusive) to `TRACKING_SHIFT_END` (exclusive), default **09:00:00 ≤ t < 17:00:00**, in `TRACKING_TIMEZONE`. Overnight shifts are not supported, and the end must be after the start.
+- **Eligibility uses the ping's recorded (device) timestamp**, never the upload time. A ping recorded at 16:45 and uploaded at 21:00, or the next morning, is accepted.
+- **Out-of-shift pings are rejected, not discarded.** The whole batch is validated before anything is written. If any ping is outside the shift, the request fails with `422` and nothing is stored. Each offending ping gets an error, for example:
+  ```json
+  { "errors": { "pings.1.recorded_at": ["The pings.1.recorded_at (2026-11-20 17:00:05) is outside the working shift (09:00–17:00 Asia/Colombo). Out-of-shift locations are not accepted."] } }
+  ```
+- **Every read applies the same window:** Stop Report, Zone Report, processed summaries, the nightly job and the map timeline only read pings inside the shift. Any out-of-shift rows that already exist (e.g. imported before the rule) are ignored consistently.
+- **The phone must stop collecting outside the shift.** The backend can reject and ignore data, but it cannot control the device. The mobile app must schedule location collection only between shift start and end in the business timezone. It should still upload buffered in-shift pings later, which the API accepts.
 
 ---
 
 ## API
 
-All endpoints are versioned under `/api/v1` and return JSON. Timestamps in responses are ISO-8601 in the business timezone (`TRACKING_TIMEZONE`).
+All endpoints are under `/api/v1`, return JSON, and require `Accept: application/json` plus a bearer token. Timestamps in responses are ISO-8601 in the business timezone.
 
-### 1. Stop Report
-
-```
-GET /api/v1/sales-reps/{salesRep}/stops?date=YYYY-MM-DD
-```
-
-```bash
-curl "http://127.0.0.1:8000/api/v1/sales-reps/1/stops?date=2026-11-30"
-```
-
-```json
-{
-  "data": [
-    {
-      "latitude": 6.90219,
-      "longitude": 79.8582,
-      "arrived_at": "2026-11-30T09:14:00+05:30",
-      "departed_at": "2026-11-30T09:43:00+05:30",
-      "duration_seconds": 1740,
-      "duration_human": "29m",
-      "ping_count": 59
-    }
-  ],
-  "meta": {
-    "sales_rep": { "id": 1, "name": "Nimal Perera", "employee_code": "REP-0001" },
-    "date": "2026-11-30",
-    "timezone": "Asia/Colombo",
-    "criteria": { "radius_meters": 50, "min_duration_minutes": 15 },
-    "ping_count": 1020,
-    "source": "summary"
-  }
-}
-```
-
-`meta.source` is `summary` when the day was served from processed data, or `live` when it was computed from raw pings (today, or a day that received late data and is waiting to be rebuilt).
-
-### 2. Zone Report
+### Upload pings (device token)
 
 ```
-GET /api/v1/zones/visits?date=YYYY-MM-DD&polygon=lat,lng;lat,lng;lat,lng[;...]
-```
-
-The zone is a polygon of 3–200 vertices, written as `lat,lng` pairs separated by `;`. It is closed automatically, and concave shapes are supported.
-
-```bash
-curl "http://127.0.0.1:8000/api/v1/zones/visits?date=2026-11-30&polygon=6.9007,79.8567;6.9007,79.8597;6.9037,79.8597;6.9037,79.8567"
-```
-
-```json
-{
-  "data": [
-    {
-      "sales_rep": { "id": 1, "name": "Nimal Perera", "employee_code": "REP-0001" },
-      "first_entered_at": "2026-11-30T09:12:30+05:30",
-      "last_seen_inside_at": "2026-11-30T09:45:00+05:30",
-      "entries": 1,
-      "pings_inside": 66,
-      "total_seconds": 1980,
-      "total_time_human": "33m"
-    }
-  ],
-  "meta": { "date": "2026-11-30", "timezone": "Asia/Colombo", "polygon": [ { "lat": 6.9007, "lng": 79.8567 } ] }
-}
-```
-
-Results are sorted by time inside, longest first.
-
-### 3. Ingestion (devices → server)
-
-```
-POST /api/v1/sales-reps/{salesRep}/locations
+POST /api/v1/locations
 ```
 
 ```json
@@ -159,17 +169,73 @@ POST /api/v1/sales-reps/{salesRep}/locations
 }
 ```
 
-Response `201`: `{ "data": { "received": 1, "stored": 1, "duplicates": 0 } }`
+Response `201`:
 
-- Accepts batches of up to 1000 pings, so devices can buffer while offline and flush later.
-- **Idempotent**: a unique key on `(sales_rep_id, recorded_at)` plus an insert-or-ignore write means a retried batch never creates duplicates.
+```json
+{ "data": { "received": 1, "stored": 1, "duplicates": 0, "conflicts": 0, "conflicting_indexes": [] } }
+```
 
-### 4. Web pages
+- 1–1000 pings per request (`TRACKING_INGEST_MAX_BATCH`). Every ping must be inside the shift and recorded no more than 5 minutes in the future.
+- **Atomic:** all new pings in the batch, and the invalidation of every affected day, are committed in one database transaction. A failure part-way stores nothing, and the device can retry the same batch.
+- **Idempotent:** a ping is identified by `(rep, recorded_at to the second)`. Re-sent identical pings are counted as `duplicates`.
+- **Conflicts are reported, not hidden:** if a stored second is re-sent with *different* coordinates, the first stored value is kept, and the ping is counted in `conflicts` with its index in `conflicting_indexes`. Two contradictory pings for the same second *within one batch* reject the batch (`422`).
+
+### Stop Report (manager token)
+
+```
+GET /api/v1/sales-reps/{salesRep}/stops?date=YYYY-MM-DD
+```
+
+```json
+{
+  "data": [
+    {
+      "latitude": 6.90219, "longitude": 79.8582,
+      "arrived_at": "2026-11-30T09:14:00+05:30", "departed_at": "2026-11-30T09:43:00+05:30",
+      "duration_seconds": 1740, "duration_human": "29m", "ping_count": 59
+    }
+  ],
+  "meta": {
+    "sales_rep": { "id": 1, "name": "Nimal Perera", "employee_code": "REP-0001" },
+    "date": "2026-11-30", "timezone": "Asia/Colombo", "shift": "09:00–17:00 Asia/Colombo",
+    "criteria": { "radius_meters": 50, "min_duration_minutes": 15 },
+    "ping_count": 960, "source": "summary"
+  }
+}
+```
+
+`meta.source` is `summary` when served from a processed summary that matches the day's latest upload. It is `live` when computed from raw pings: today, never processed, or outdated by a later upload and waiting for its rebuild. `arrived_at`/`departed_at` are the first and last GPS samples inside the stop. The true arrival and departure fall somewhere between those samples and their neighbours.
+
+### Zone Report (manager token)
+
+```
+GET /api/v1/zones/visits?date=YYYY-MM-DD&polygon=lat,lng;lat,lng;lat,lng[;...]
+```
+
+The polygon must have 3–200 distinct vertices and enclose a non-zero area. It must not self-intersect or span 180° of longitude or more, and the string is limited to 10,000 characters. It is closed implicitly; a repeated closing vertex is allowed. Results cover only the manager's team, sorted by estimated time inside.
+
+```json
+{
+  "data": [
+    {
+      "sales_rep": { "id": 1, "name": "Nimal Perera", "employee_code": "REP-0001" },
+      "first_entered_at": "2026-11-30T09:12:30+05:30",
+      "last_seen_inside_at": "2026-11-30T09:45:00+05:30",
+      "entries": 1, "pings_inside": 66,
+      "estimated_seconds_inside": 1980, "estimated_time_inside_human": "33m"
+    }
+  ],
+  "meta": { "date": "2026-11-30", "shift": "09:00–17:00 Asia/Colombo", "max_gap_minutes": 10, "estimation": "…", "polygon": [ … ] }
+}
+```
+
+### Web pages (manager session)
 
 | URL | Description |
 |---|---|
-| `/` | Rep list with links to each rep's last tracked day |
-| `/sales-reps/{id}/day?date=YYYY-MM-DD` | Day view: stats, timeline (stops and movements), Leaflet map with the track and stop radii. Clicking a timeline entry focuses it on the map. |
+| `/login` | Manager sign-in |
+| `/` | The manager's reps, with links to each rep's last tracked day |
+| `/sales-reps/{id}/day?date=YYYY-MM-DD` | Stats, timeline (stops/movements) and Leaflet map, all limited to the shift |
 
 ---
 
@@ -177,101 +243,109 @@ Response `201`: `{ "data": { "received": 1, "stored": 1, "duplicates": 0 } }`
 
 ```mermaid
 flowchart LR
-    D["Rep device"] -->|"POST batch (idempotent)"| I["LocationIngestor"]
+    D["Device (token)"] -->|"POST batch"| I["LocationIngestor<br/>one transaction"]
     I --> P[("location_pings<br/>raw, append-only")]
-    I -->|"late data for a past day"| Q["ProcessRepDay job"]
-    S["Scheduler 00:30<br/>tracking:process-day"] --> R
-    Q --> R["RepDayProcessor"]
-    R -->|"TrackLoader → DayAnalyzer"| SUM[("rep_day_summaries<br/>+ rep_day_segments<br/>encoded polylines")]
-    API1["GET stops"] --> DRS["DayReportService"]
-    WEB["Day view"] --> DRS
-    DRS -->|"fresh summary"| SUM
-    DRS -->|"today / stale"| P
-    API2["GET zones/visits"] --> Z["ZoneVisitCalculator"]
-    Z -->|"bbox prefilter + exact polygon"| P
+    I --> R[("rep_day_revisions<br/>revision++ per affected day")]
+    I -->|"after commit, if outdated"| Q["ProcessRepDay job"]
+    SW["tracking:rebuild-stale<br/>every 5 min"] --> Q
+    N["tracking:process-day<br/>nightly 00:30"] --> PR
+    Q --> PR["RepDayProcessor<br/>reads revision, then pings"]
+    PR --> S[("rep_day_summaries<br/>+ rep_day_segments<br/>stamped with source_revision")]
+    M["Manager (session/token)"] --> API["Stop / Zone / Day view"]
+    API --> DRS["DayReportService"]
+    DRS -->|"summary.source_revision == revision"| S
+    DRS -->|"otherwise"| P
 ```
 
 | Layer | Classes |
 |---|---|
-| HTTP | `Api\V1\{LocationIngest,StopReport,ZoneVisit}Controller`, Form Requests, API Resources, `SalesRep(Day)Controller` + Blade |
-| Domain services (`app/Services/Tracking`) | `LocationIngestor`, `TrackLoader`, `StopDetector`, `DayAnalyzer` → `DayAnalysis`, `RepDayProcessor`, `DayReportService`, `ZoneVisitCalculator` |
-| Geo utilities (`app/Support/Geo`) | `GeoMath` (haversine, point-in-polygon, bbox), `TrackSimplifier` (Douglas–Peucker), `Polyline` (Google encoded polyline) |
-| Time | `App\Support\TrackingDay`: converts between business days and UTC storage |
-| Background | `ProcessRepDay` (unique queued job), `tracking:process-day` command (scheduled nightly) |
+| HTTP | `Api\V1\{LocationIngest,StopReport,ZoneVisit}Controller`, Form Requests (`StoreLocationPingsRequest`, `ZoneVisitRequest`, `StopReportRequest`), `WithinWorkingShift` rule, API Resources, `Auth\LoginController`, `SalesRep(Day)Controller` + Blade |
+| Auth | Sanctum tokens on `Device` and `User`, `SalesRepPolicy` |
+| Domain (`app/Services/Tracking`) | `LocationIngestor`, `RepDayRevisions`, `RepDayRebuildDispatcher`, `TrackLoader`, `StopDetector`, `DayAnalyzer` → `DayAnalysis`, `RepDayProcessor`, `DayReportService`, `ZoneVisitCalculator` |
+| Geo (`app/Support/Geo`) | `GeoMath` (haversine, point-in-polygon, polygon checks), `TrackSimplifier` (Douglas–Peucker), `Polyline` |
+| Time | `App\Support\TrackingDay` (business day, shift bounds, UTC ranges) |
 
-### Data model
-
-| Table | Purpose | Notes |
-|---|---|---|
-| `sales_reps` | The field team | `employee_code`, `device_id` unique |
-| `location_pings` | **Raw source of truth** | `decimal(9,6)` coords (~0.1 m), UTC `recorded_at`, `accuracy_meters`, `speed_mps`. Unique `(sales_rep_id, recorded_at)` (dedupe and the per-rep day lookup index), index `(recorded_at, latitude, longitude)` for the zone bounding-box prefilter |
-| `rep_day_summaries` | One row per rep per day | ping count, distance, first/last ping, **whole-day track as an encoded polyline**, `is_stale` flag |
-| `rep_day_segments` | Ordered timeline of `stop` / `move` segments | stops keep centroid and duration; moves keep distance and an encoded, simplified path |
-
----
-
-## Continuous tracking vs. storage optimisation
-
-Management needs a complete record with **zero data loss**, but a rep pinging every 30 seconds produces ~1,000 rows per shift. That is ~250k rows per rep per year, and it grows linearly with the team. The design separates the two concerns:
-
-### 1. Never lose data (write path)
-- **Append-only raw log.** Every accepted ping is stored as-is, including low-accuracy fixes. Filtering happens at analysis time and never at write time, so the analysis can be improved later and re-run over the full history.
-- **Idempotent batch ingest.** Devices buffer offline and retry freely. The unique key turns duplicates into no-ops instead of errors or double counts.
-- **Late data is reconciled automatically.** When pings arrive for a day that was already processed, that summary is marked `is_stale`, readers fall back to raw data straight away, and a unique `ProcessRepDay` job rebuilds the day in the background.
-
-### 2. Make reads cheap (read path)
-- **Process once, read many times.** A nightly job compresses each rep-day into one summary row plus ~15–20 segment rows, so reports never re-scan ~1,000 points.
-- **Track compression.** Paths are simplified with Douglas–Peucker (5 m tolerance) and stored as Google encoded polylines at 6-decimal precision.
-
-  Measured on the seeded data, one rep-day of **1,020 raw pings (~60–80 KB with indexes)** becomes **one ~2.4 KB polyline plus ~1–1.5 KB of segment paths**, about **95% smaller**, and displays identically on the map.
-- **Lean reads of raw data.** When raw data is needed (today, stale days, zone queries), `TrackLoader` reads three columns through the base query builder with no Eloquent hydration. It uses the `(sales_rep_id, recorded_at)` index.
-- **Indexed spatial prefilter.** Zone queries first narrow down reps with an indexed date and bounding-box query, then run the exact polygon test only on those reps' tracks.
-
-### 3. Scaling the raw log (next steps)
-Raw pings remain the source of truth, so the expected production path is:
-- **Partition `location_pings` by month** (PostgreSQL declarative partitioning) so old data can be detached or archived cheaply.
-- Move partitions older than *N* months to **cold storage** (e.g. Parquet in S3). Summaries and segments stay hot for historical lookups, and raw data can be reloaded if a day ever needs to be re-analysed.
-- At larger scale, use **PostGIS** (`geography(Point)` + GiST index, `ST_Within`) or **TimescaleDB** (hypertables with native compression) instead of the portable bounding-box prefilter.
+| Table | Purpose |
+|---|---|
+| `sales_reps` | Field team; `manager_id` → `users` |
+| `devices` | Phones; `sales_rep_id`, unique `identifier`; tokenable for Sanctum |
+| `users` | Managers (`is_manager`) |
+| `location_pings` | **Raw source of truth.** Unique `(sales_rep_id, recorded_at)`; index `(recorded_at, latitude, longitude)` for the zone prefilter |
+| `rep_day_revisions` | Revision counter per rep and business day |
+| `rep_day_summaries` / `rep_day_segments` | Derived day summary, stop/move timeline, encoded polylines; `source_revision` |
 
 ---
 
-## Algorithms
+## Consistency: uploads vs. processing
+
+The problem was that the processor read the pings and then wrote a "fresh" summary. A ping committed in between was missing from the summary, and nothing marked it outdated.
+
+The fix uses a **per-day revision**:
+
+1. **Ingest:** in the same transaction as the inserts, `rep_day_revisions.revision` is incremented for every business day that received new pings.
+2. **Process:** `RepDayProcessor` reads the day's revision **before** it reads the pings, then stores the summary with `source_revision = <that revision>`. The write is guarded so that a slower, older run can never overwrite a summary built from a newer revision (`lockForUpdate` + revision comparison).
+3. **Read:** a summary is used only while `source_revision == current revision`. Otherwise the day is computed live from raw pings, so a report never omits an accepted upload.
+4. **Follow-up rebuilds cannot be lost:**
+   - after commit, the ingest queues a rebuild for every affected day that is outdated, including **today** if today was processed manually;
+   - after writing, the processor checks the revision again and queues a follow-up if it moved;
+   - `ProcessRepDay` is deliberately **not** a unique job. A unique lock held during a running rebuild, or left behind by a failed dispatch, could drop the follow-up. Duplicate jobs are cheap, because a job exits immediately when the summary is already current;
+   - if dispatching fails (queue down), the error is reported, the upload still succeeds, and the day stays marked outdated. A retried upload re-requests the rebuild, and the scheduled `tracking:rebuild-stale` sweep recovers anything left over.
+
+`tests/Feature/ConcurrentProcessingTest.php` demonstrates the interleaving deterministically. It injects an upload between the processor's ping read and its summary write. The tests fail if the revision is read after the pings or if the job is made unique (checked by temporarily reintroducing each defect).
+
+---
+
+## Storage and performance (what is and isn't saved)
+
+**Zero data loss means the raw pings are kept.** Summaries are stored *in addition* to them, so **total database storage grows**: it is the raw pings plus a comparatively small derived summary. The earlier claim that storage shrinks by ~95% was wrong and has been removed.
+
+What the design does provide:
+
+| Aspect | Effect |
+|---|---|
+| **Derived track size** | A processed day of ~960 in-shift pings is stored as one encoded, simplified polyline (~2–2.5 KB) plus ~15–20 segment rows with their own short polylines (~1–1.5 KB). That is a small fraction of the raw rows for the same day, but it is extra storage on top of them. |
+| **Total storage** | Raw pings (≈ one row per ping, with two indexes) + revisions (one row per rep-day) + summaries. It grows linearly with reps × days. Reducing it requires the archival options below, not summarisation. |
+| **Query performance** | Processed past days are answered from a handful of summary rows instead of re-reading and re-analysing ~1,000 pings. Raw reads (today, outdated days, zone checks) use the `(sales_rep_id, recorded_at)` index and read three columns without Eloquent hydration. The zone report first narrows candidates with an indexed date and bounding-box query, then loads the in-shift track of each candidate rep (one query per candidate). |
+
+To actually reduce storage at scale (not implemented): partition `location_pings` by month (PostgreSQL), move old partitions to cold storage (e.g. Parquet/S3) while keeping summaries hot, or use TimescaleDB compression. PostGIS (`geography` + GiST) would replace the portable bounding-box prefilter.
+
+---
+
+## Algorithms and estimation limits
+
+GPS gives discrete, noisy samples. **Durations, distances and zone times are estimates derived from those samples, not exact measurements.**
 
 ### Stop detection (`StopDetector`)
-Runs over the day's ordered pings and grows a cluster while each next ping is within **50 m of the cluster's running centroid**. A centroid is used instead of the first ping so that GPS jitter around a shop does not break the stop.
-- If the cluster spans **≥ 15 minutes** (first to last ping), it becomes a stop, and scanning continues after it.
-- Otherwise the window slides forward by one ping, so a stop is found even if it starts partway through a short cluster.
-- This is linear in practice: walking clusters break after a few pings, and qualifying clusters are skipped in one jump.
+- A cluster of consecutive pings is grown one ping at a time. A ping is accepted only if, after adding it, **every** ping in the cluster is within the radius (50 m) of the cluster's new centroid.
+- A cluster spanning ≥ 15 minutes (first to last sample) is a stop. Otherwise the window slides forward by one ping.
+- The centroid is checked against the radius minus 0.1 m, so the guarantee also holds for the reported centre, which is rounded to 6 decimals.
+- This fixes a confirmed defect: the old check compared each new ping only with the *running* centroid, so slow "creeping" drift could pull the centroid along. One reproduced case reported a stop for a track covering ~196 m in 15 minutes, with the first ping ~148 m from the reported centre.
+- Re-measuring is bounded with the triangle inequality, so ordinary days stay roughly linear.
+- **Limitation:** clusters are grown greedily from the first ping. A genuine stop whose GPS jitter approaches the full radius (e.g. ±45 m on a 50 m radius) can be split or missed, because an early sub-cluster can momentarily exceed the radius. Jitter up to ~±40 m is detected in tests.
 
-Edge cases covered by tests: exactly 15:00 counts as a stop and 14:00 does not; 20 m jitter does not break a stop; slow drift beyond 50 m is not a stop; short pauses between walks are not stops.
-
-### Day timeline (`DayAnalyzer`)
-The time between stops becomes **move** segments. Each move runs from the last ping of the previous stop to the first ping of the next stop, with its distance (sum of haversine legs) and a simplified path. Total distance is the sum of the move distances, so GPS jitter inside stops does not inflate it.
+### Timeline and distance (`DayAnalyzer`)
+Moves run from the last ping of one stop to the first ping of the next. Distance is the sum of haversine distances between consecutive samples; it is labelled "estimated" in the UI. It under-estimates curved paths between samples, and jitter on moves adds noise. Pings with reported accuracy worse than 100 m are stored but excluded from all analysis.
 
 ### Zone time (`ZoneVisitCalculator`)
-1. **Prefilter**: reps with any ping on that day inside the polygon's bounding box (indexed query).
-2. **Exact test**: ray-casting point-in-polygon on each candidate's ordered track.
-3. **Time accounting** for each pair of consecutive pings:
-   - both inside → add the full interval;
-   - the pair crosses the boundary → add **half** the interval (unbiased estimate of the crossing time);
-   - intervals are **capped at 10 minutes**, so a device that goes silent inside a zone does not inflate the total.
-4. It also reports the number of separate entries, the first entry time, and the last time the rep was seen inside.
+For each pair of consecutive in-shift samples: both inside → the full interval counts; the pair crosses the boundary → half the interval counts (the crossing time is unknown); every interval is capped at 10 minutes. A single sample inside counts as an entry with 0 s. A pass that happens entirely between two samples cannot be observed. Point-in-polygon treats coordinates as planar (fine at city scale).
 
 ---
 
 ## Configuration
 
-All tunables live in `config/tracking.php` and can be overridden in `.env`:
+All tunables are in `config/tracking.php` and can be overridden in `.env`:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `TRACKING_TIMEZONE` | `UTC` (`.env.example`: `Asia/Colombo`) | Timezone that defines a business "day" |
+| `TRACKING_TIMEZONE` | `UTC` (`.env.example`: `Asia/Colombo`) | Business timezone: defines "day" and the shift |
+| `TRACKING_SHIFT_START` / `TRACKING_SHIFT_END` | `09:00` / `17:00` | Shift window (start inclusive, end exclusive, `HH:MM`) |
 | `TRACKING_STOP_RADIUS_METERS` | `50` | Stop radius |
 | `TRACKING_STOP_MIN_DURATION_MINUTES` | `15` | Minimum stop length |
-| `TRACKING_MAX_ACCURACY_METERS` | `100` | Pings with worse accuracy are stored but ignored by the analysis |
-| `TRACKING_ZONE_MAX_GAP_MINUTES` | `10` | Cap on the time credited between two pings |
-| `TRACKING_SIMPLIFY_TOLERANCE_METERS` | `5` | Douglas–Peucker tolerance |
-| `TRACKING_INGEST_MAX_BATCH` | `1000` | Maximum pings per ingest request |
+| `TRACKING_MAX_ACCURACY_METERS` | `100` | Worse fixes are stored but ignored by analysis |
+| `TRACKING_ZONE_MAX_GAP_MINUTES` | `10` | Cap on time credited between two samples |
+| `TRACKING_SIMPLIFY_TOLERANCE_METERS` | `5` | Douglas–Peucker tolerance for derived tracks |
+| `TRACKING_INGEST_MAX_BATCH` | `1000` | Maximum pings per upload |
+| `DEMO_MANAGER_PASSWORD` | *(empty)* | Seeder only; random if empty |
 
 ---
 
@@ -279,37 +353,46 @@ All tunables live in `config/tracking.php` and can be overridden in `.env`:
 
 ```bash
 php artisan test --compact
+vendor/bin/pint --format agent
 ```
 
-There are 45 tests (unit and feature) covering:
-- **Unit**: haversine, convex and concave point-in-polygon, polyline encoding against Google's reference vector, Douglas–Peucker, stop detection edge cases, timeline building.
-- **Feature**: Stop Report (live vs. summary source, other days and other reps ignored, inaccurate fixes ignored, business-timezone day boundaries, validation, 404), Zone Report (time inside with boundary halves, multiple entries, gap cap, sorting, validation), ingestion (idempotency, late data marks the day stale and queues a rebuild, validation), the processing command (idempotent re-runs, defaults to yesterday), and the web pages.
+The suite has 107 tests. It runs on in-memory SQLite and pins the timezone and shift in `phpunit.xml`. It covers:
+- **Stop detection:** creeping drift (the reproduced ~196 m case), slow drift, heavy jitter, exactly 15:00 vs 14:00, and an invariant check that every ping of every stop lies within 50 m of the reported centre.
+- **Consistency:** an upload interleaved during processing, a lost upload dispatch, a slower run overwriting newer data, non-unique jobs and no-op rebuilds, today's processed summary followed by more uploads, batches spanning several days, a mid-batch failure followed by a retry (SQLite trigger), dispatch failure and retry, and the stale-day sweep.
+- **Auth:** 401 without a token; real device tokens and revocation; device↔manager ability separation; non-managers refused; other teams' reps hidden (404) on the API and the pages; login, logout and throttling; the policy matrix.
+- **Shift:** boundary seconds in local time and UTC, delayed uploads, mixed valid/invalid batches with exact messages, configured shifts, and old out-of-shift rows ignored by every report.
+- **Zone and validation:** estimated time with boundary halves, gap cap, single sample, sorting, team scoping, closed, degenerate, collinear, self-intersecting, antimeridian and oversized polygons, and impossible dates.
 
-Code style is checked with Laravel Pint (`vendor/bin/pint`).
+### PostgreSQL
+
+To run the suite against a **separate, disposable** PostgreSQL database (never your working database), set real environment variables. They take precedence over `phpunit.xml`:
+
+```powershell
+# create once:  createdb -h 127.0.0.1 -p 5432 -U postgres sales_rep_tracker_test
+$env:DB_CONNECTION="pgsql"; $env:DB_HOST="127.0.0.1"; $env:DB_PORT="5432"
+$env:DB_DATABASE="sales_rep_tracker_test"; $env:DB_USERNAME="postgres"; $env:DB_PASSWORD="<password>"
+php artisan test --compact
+```
+
+The partial-failure test uses a SQLite trigger and is skipped on PostgreSQL.
 
 ---
 
 ## Assumptions
 
-The brief says to make assumptions where details are missing and note them here:
+1. A **day** is a calendar day in `TRACKING_TIMEZONE`, and the **shift** sits inside that day (no overnight shifts). Pings are stored in UTC.
+2. Shift eligibility is decided by the device's `recorded_at`, truncated to the second, as stored.
+3. **"Moved less than 50 m"** means every sample of the stop lies within 50 m of the stop's reported centre.
+4. Stop duration runs from the first to the last sample inside the radius. Gaps inside a stop (phone asleep in a shop) do not break it.
+5. A ping is identified by `(rep, second)`. The first stored coordinates for a second win, and later contradictory re-sends are reported as `conflicts`.
+6. Zone polygons are planar, use `lat,lng;…` order, and must be simple (non-self-intersecting) and not cross the antimeridian.
+7. Each device belongs to exactly one rep at a time, and each rep has at most one manager.
+8. Rep CRUD is out of scope. Reps come from the seeder or factories, and teams are assigned with `tracking:create-manager --assign`.
 
-1. **"Day"** means the calendar day in a configurable business timezone (`TRACKING_TIMEZONE`). Pings are stored in UTC.
-2. **"Moved less than 50 m"** is measured from the cluster's running centroid, not from the first ping. This is more robust to GPS noise.
-3. **Stop duration** runs from the first to the last ping inside the radius. It is not extended to the first ping outside it, which errs on the side of not over-reporting.
-4. **Gaps inside a stop** (e.g. the phone sleeping in a shop) do not break the stop. Stops are judged on location, not ping density.
-5. **Zone format**: a polygon passed as `lat,lng;lat,lng;…` in the query string. It must have at least 3 vertices, is closed implicitly, is planar (fine at city scale), and must not cross the antimeridian.
-6. **Zone time** is estimated from consecutive pings: crossing intervals count half, and gaps are capped at 10 minutes. If a rep passes through a zone entirely between two pings, that visit cannot be observed and is not counted.
-7. **Low-accuracy fixes** (> 100 m) are kept for completeness but excluded from all analysis.
-8. **Ping timestamps** come from the device and have one-second resolution. Two pings from the same rep in the same second are treated as the same ping. Timestamps more than 5 minutes in the future are rejected.
-9. **Authentication** is out of scope for the exercise. In production, devices would authenticate with per-device tokens (e.g. Laravel Sanctum), the rep would be derived from the token instead of the URL, and report endpoints would be restricted to managers.
-10. **Rep management** (CRUD) is out of scope. Reps are created by the seeder or factories.
+## Known limitations
 
----
-
-## Production notes & next steps
-
-- Authentication: device tokens via Sanctum, plus manager roles and policies on the report endpoints.
-- PostgreSQL partitioning and cold-storage archival of raw pings; PostGIS for spatial indexes (see [Scaling the raw log](#3-scaling-the-raw-log-next-steps)).
-- Optional server-side ingest buffering (queue or Redis stream) if write volume ever exceeds what direct batched inserts can handle.
-- Cache zone reports for past days. Past days rarely change, and late data could invalidate the cache with the same mechanism as `is_stale`.
-- Show live positions on the day view for the current day, via polling or Reverb websockets.
+- **Stop detection is greedy:** jitter approaching the full radius can split or hide a genuine stop (see above).
+- **Zone report cost:** it loads the in-shift track of each candidate rep separately. That is fine for teams of tens to hundreds, but large fleets would want PostGIS or pre-computed per-day bounding boxes.
+- **Concurrency is demonstrated deterministically in-process.** Multi-process load testing against PostgreSQL has not been done.
+- **Tokens do not expire by default.** Set `SANCTUM_EXPIRATION` (minutes) or rotate device tokens with `tracking:register-device`.
+- Phone-side behaviour (stopping collection outside the shift, buffering offline) is the mobile app's responsibility.
