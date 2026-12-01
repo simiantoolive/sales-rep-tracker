@@ -9,7 +9,7 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
 /**
- * @property-read array{sales_rep: SalesRep, first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, total_seconds: int} $resource
+ * @property-read array{sales_rep: SalesRep, first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, estimated_seconds_inside: int} $resource
  */
 class ZoneVisitResource extends JsonResource
 {
@@ -32,8 +32,8 @@ class ZoneVisitResource extends JsonResource
             'last_seen_inside_at' => TrackingDay::localTime($this->resource['last_seen_inside_at'])->toIso8601String(),
             'entries' => $this->resource['entries'],
             'pings_inside' => $this->resource['pings_inside'],
-            'total_seconds' => $this->resource['total_seconds'],
-            'total_time_human' => CarbonInterval::seconds($this->resource['total_seconds'])->cascade()->forHumans(['short' => true]),
+            'estimated_seconds_inside' => $this->resource['estimated_seconds_inside'],
+            'estimated_time_inside_human' => CarbonInterval::seconds($this->resource['estimated_seconds_inside'])->cascade()->forHumans(['short' => true]),
         ];
     }
 }

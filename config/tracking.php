@@ -17,6 +17,25 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Working Shift
+    |--------------------------------------------------------------------------
+    |
+    | Reps are tracked only during the shift, in the business timezone above:
+    | start is inclusive, end is exclusive (09:00:00 <= t < 17:00:00). The
+    | recorded (device) timestamp decides eligibility, never the upload time.
+    | Uploads containing out-of-shift pings are rejected, and every report,
+    | summary and map only reads pings inside the shift. Overnight shifts
+    | (end before start) are not supported.
+    |
+    */
+
+    'shift' => [
+        'start' => env('TRACKING_SHIFT_START', '09:00'),
+        'end' => env('TRACKING_SHIFT_END', '17:00'),
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Stop Detection
     |--------------------------------------------------------------------------
     |
@@ -74,5 +93,17 @@ return [
     */
 
     'ingest_max_batch' => (int) env('TRACKING_INGEST_MAX_BATCH', 1000),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Demo Seeder
+    |--------------------------------------------------------------------------
+    |
+    | Password for the seeded manager@example.com account. Set it in your local
+    | .env only; when empty the seeder generates one and prints it once.
+    |
+    */
+
+    'demo_manager_password' => env('DEMO_MANAGER_PASSWORD'),
 
 ];

@@ -23,7 +23,7 @@ final class TrackLoader
      */
     public function forRepOnDay(int $salesRepId, CarbonImmutable $day): array
     {
-        [$rangeStart, $rangeEnd] = TrackingDay::utcRange($day);
+        [$rangeStart, $rangeEnd] = TrackingDay::shiftUtcRange($day);
 
         return LocationPing::query()
             ->toBase()
@@ -51,7 +51,7 @@ final class TrackLoader
      */
     public function repIdsActiveOn(CarbonImmutable $day): array
     {
-        [$rangeStart, $rangeEnd] = TrackingDay::utcRange($day);
+        [$rangeStart, $rangeEnd] = TrackingDay::shiftUtcRange($day);
 
         return LocationPing::query()
             ->where('recorded_at', '>=', $rangeStart)

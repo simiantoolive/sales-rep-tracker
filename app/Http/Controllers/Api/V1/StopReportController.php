@@ -34,6 +34,7 @@ class StopReportController extends Controller
                 ],
                 'date' => $day->toDateString(),
                 'timezone' => TrackingDay::timezone(),
+                'shift' => TrackingDay::shiftLabel(),
                 'criteria' => [
                     'radius_meters' => $stopDetector->radiusMeters(),
                     'min_duration_minutes' => $stopDetector->minDurationMinutes(),

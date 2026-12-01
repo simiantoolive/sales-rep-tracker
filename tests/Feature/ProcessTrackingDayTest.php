@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Enums\SegmentType;
 use App\Models\RepDaySummary;
 use App\Models\SalesRep;
+use App\Services\Tracking\RepDayRevisions;
 use App\Support\Geo\Polyline;
 use App\Support\TrackingDay;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -31,7 +32,8 @@ class ProcessTrackingDayTest extends TestCase
         $summary = RepDaySummary::query()->with('segments')->sole();
         $this->assertSame(self::DATE, $summary->tracked_on);
         $this->assertSame(count($stop) + count($walk), $summary->ping_count);
-        $this->assertFalse($summary->is_stale);
+        $this->assertSame(0, $summary->source_revision);
+        $this->assertNotNull(app(RepDayRevisions::class)->freshSummary($salesRep->id, self::DATE));
         $this->assertSame([SegmentType::Stop, SegmentType::Move], $summary->segments->pluck('type')->all());
         $this->assertLessThan(count($walk), count(Polyline::decode($summary->track_polyline)));
     }

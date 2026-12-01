@@ -3,6 +3,7 @@
 namespace Database\Factories;
 
 use App\Models\SalesRep;
+use App\Models\User;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
 /**
@@ -20,7 +21,15 @@ class SalesRepFactory extends Factory
         return [
             'name' => fake()->name(),
             'employee_code' => fake()->unique()->bothify('REP-####'),
-            'device_id' => fake()->unique()->uuid(),
+            'manager_id' => null,
         ];
+    }
+
+    /**
+     * Assign the rep to a manager's team.
+     */
+    public function managedBy(User $manager): static
+    {
+        return $this->state(fn (array $attributes): array => ['manager_id' => $manager->id]);
     }
 }

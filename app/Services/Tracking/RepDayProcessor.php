@@ -9,38 +9,56 @@ use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Compresses one rep's raw day into a summary row, a handful of segments,
- * and encoded polylines. Safe to re-run: the previous result is replaced.
+ * Compresses one rep's working-shift pings into a summary row, a handful of
+ * segments, and encoded polylines.
+ *
+ * Concurrency: the day's revision is read BEFORE the pings, and the summary
+ * is stamped with it. An upload that commits after that read bumps the
+ * revision, so the summary is treated as outdated and a follow-up rebuild is
+ * queued. A slower run can never overwrite a summary built from a newer
+ * revision. Safe to re-run.
  */
 final class RepDayProcessor
 {
     public function __construct(
         private TrackLoader $trackLoader,
         private DayAnalyzer $dayAnalyzer,
+        private RepDayRevisions $revisions,
+        private RepDayRebuildDispatcher $rebuildDispatcher,
     ) {}
 
     public function process(int $salesRepId, CarbonImmutable $day): RepDaySummary
     {
+        $date = $day->toDateString();
+        $revision = $this->revisions->current($salesRepId, $date);
+
         $analysis = $this->dayAnalyzer->analyze(
             $this->trackLoader->forRepOnDay($salesRepId, $day),
             DayAnalysis::SOURCE_SUMMARY,
         );
 
-        return DB::transaction(function () use ($salesRepId, $day, $analysis): RepDaySummary {
-            RepDaySummary::query()
+        $summary = DB::transaction(function () use ($salesRepId, $date, $analysis, $revision): RepDaySummary {
+            $existing = RepDaySummary::query()
                 ->where('sales_rep_id', $salesRepId)
-                ->where('tracked_on', $day->toDateString())
-                ->delete();
+                ->where('tracked_on', $date)
+                ->lockForUpdate()
+                ->first();
+
+            if ($existing !== null && $existing->source_revision > $revision) {
+                return $existing;
+            }
+
+            $existing?->delete();
 
             $summary = RepDaySummary::query()->create([
                 'sales_rep_id' => $salesRepId,
-                'tracked_on' => $day->toDateString(),
+                'tracked_on' => $date,
                 'ping_count' => $analysis->pingCount,
                 'distance_meters' => $analysis->distanceMeters,
                 'first_ping_at' => $this->toUtc($analysis->firstPingAt),
                 'last_ping_at' => $this->toUtc($analysis->lastPingAt),
                 'track_polyline' => Polyline::encode($analysis->track),
-                'is_stale' => false,
+                'source_revision' => $revision,
                 'processed_at' => now(),
             ]);
 
@@ -58,6 +76,12 @@ final class RepDayProcessor
 
             return $summary;
         });
+
+        if ($this->revisions->current($salesRepId, $date) !== $summary->source_revision) {
+            $this->rebuildDispatcher->dispatch($salesRepId, $date);
+        }
+
+        return $summary;
     }
 
     private function toUtc(?int $timestamp): ?string

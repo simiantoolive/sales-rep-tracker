@@ -5,18 +5,20 @@ namespace App\Http\Controllers;
 use App\Models\SalesRep;
 use App\Support\TrackingDay;
 use Carbon\CarbonImmutable;
+use Illuminate\Http\Request;
 use Illuminate\View\View;
 
 class SalesRepController extends Controller
 {
     /**
-     * List reps with a link to their most recent tracked day.
+     * List the signed-in manager's reps with a link to their most recent tracked day.
      */
-    public function index(): View
+    public function index(Request $request): View
     {
         $today = TrackingDay::today()->toDateString();
 
         $salesReps = SalesRep::query()
+            ->managedBy($request->user())
             ->withMax('locationPings as last_ping_at', 'recorded_at')
             ->orderBy('name')
             ->get()

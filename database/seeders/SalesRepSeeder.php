@@ -3,15 +3,33 @@
 namespace Database\Seeders;
 
 use App\Models\SalesRep;
+use App\Models\User;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Str;
 
 class SalesRepSeeder extends Seeder
 {
+    public const DEMO_MANAGER_EMAIL = 'manager@example.com';
+
     /**
-     * Seed a small field team.
+     * Seed a demo manager and their field team.
+     *
+     * The manager password comes from DEMO_MANAGER_PASSWORD in .env (never
+     * committed); when it is empty a random password is generated and printed.
      */
     public function run(): void
     {
+        $password = config('tracking.demo_manager_password') ?: Str::password(16, symbols: false);
+
+        $manager = User::query()->updateOrCreate(
+            ['email' => self::DEMO_MANAGER_EMAIL],
+            ['name' => 'Demo Manager', 'password' => $password, 'is_manager' => true],
+        );
+
+        if (! config('tracking.demo_manager_password')) {
+            $this->command?->warn('Demo manager '.self::DEMO_MANAGER_EMAIL." password (shown once): {$password}");
+        }
+
         $team = [
             ['name' => 'Nimal Perera', 'employee_code' => 'REP-0001'],
             ['name' => 'Ayesha Fernando', 'employee_code' => 'REP-0002'],
@@ -21,7 +39,7 @@ class SalesRepSeeder extends Seeder
         ];
 
         foreach ($team as $member) {
-            SalesRep::factory()->create($member);
+            SalesRep::factory()->managedBy($manager)->create($member);
         }
     }
 }

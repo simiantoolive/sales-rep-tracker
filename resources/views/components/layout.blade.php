@@ -24,7 +24,14 @@
 <body>
     <header>
         <a class="brand" href="{{ route('sales-reps.index') }}">Sales Rep Tracker</a>
-        <span class="muted">Times shown in {{ config('tracking.timezone') }}</span>
+        <span class="muted">Times shown in {{ config('tracking.timezone') }} · Shift {{ \App\Support\TrackingDay::shiftLabel() }}</span>
+        @auth
+            <form method="POST" action="{{ route('logout') }}" style="margin-left:auto">
+                @csrf
+                <span class="muted">{{ auth()->user()->name }}</span>
+                <button type="submit" style="font:inherit;margin-left:8px;padding:4px 10px;border:1px solid var(--line);border-radius:6px;background:#fff;cursor:pointer">Sign out</button>
+            </form>
+        @endauth
     </header>
     <main>
         {{ $slot }}

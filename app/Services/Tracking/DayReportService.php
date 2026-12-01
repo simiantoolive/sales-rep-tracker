@@ -9,26 +9,24 @@ use App\Support\Geo\Polyline;
 use Carbon\CarbonImmutable;
 
 /**
- * Serves a rep's day from the processed summary when it is fresh, and falls
- * back to analysing raw pings for the current day or stale summaries.
+ * Serves a rep's day from the processed summary only while it matches the
+ * day's current revision; otherwise (today, never processed, or outdated by a
+ * later upload) the day is analysed from the raw shift pings.
  */
 final class DayReportService
 {
     public function __construct(
         private TrackLoader $trackLoader,
         private DayAnalyzer $dayAnalyzer,
+        private RepDayRevisions $revisions,
     ) {}
 
     public function forDay(SalesRep $salesRep, CarbonImmutable $day): DayAnalysis
     {
-        $summary = $salesRep->daySummaries()
-            ->where('tracked_on', $day->toDateString())
-            ->where('is_stale', false)
-            ->with('segments')
-            ->first();
+        $summary = $this->revisions->freshSummary($salesRep->id, $day->toDateString());
 
         if ($summary !== null) {
-            return $this->fromSummary($summary);
+            return $this->fromSummary($summary->load('segments'));
         }
 
         return $this->dayAnalyzer->analyze(

@@ -4,13 +4,16 @@ namespace App\Services\Tracking;
 
 use App\Models\LocationPing;
 use App\Models\SalesRep;
+use App\Models\User;
 use App\Support\Geo\GeoMath;
 use App\Support\TrackingDay;
 use Carbon\CarbonImmutable;
 use Illuminate\Container\Attributes\Config;
 
 /**
- * Works out which reps entered a polygon on a given day and for how long.
+ * Works out which of a manager's reps entered a polygon during the working
+ * shift on a given day, and ESTIMATES how long they spent inside. GPS samples
+ * are discrete, so time inside is an estimate, never an exact measurement.
  */
 final class ZoneVisitCalculator
 {
@@ -21,13 +24,14 @@ final class ZoneVisitCalculator
 
     /**
      * @param  list<array{lat: float, lng: float}>  $polygon
-     * @return list<array{sales_rep: SalesRep, first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, total_seconds: int}>
+     * @return list<array{sales_rep: SalesRep, first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, estimated_seconds_inside: int}>
      */
-    public function visits(array $polygon, CarbonImmutable $day): array
+    public function visits(array $polygon, CarbonImmutable $day, User $manager): array
     {
         $visits = [];
         $candidateReps = SalesRep::query()
-            ->whereIn('id', $this->candidateRepIds($polygon, $day))
+            ->managedBy($manager)
+            ->whereIn('id', $this->candidateRepIds($polygon, $day, $manager))
             ->orderBy('name')
             ->get();
 
@@ -39,7 +43,7 @@ final class ZoneVisitCalculator
             }
         }
 
-        usort($visits, fn (array $left, array $right): int => $right['total_seconds'] <=> $left['total_seconds']);
+        usort($visits, fn (array $left, array $right): int => $right['estimated_seconds_inside'] <=> $left['estimated_seconds_inside']);
 
         return $visits;
     }
@@ -51,7 +55,7 @@ final class ZoneVisitCalculator
      *
      * @param  list<array{lat: float, lng: float, at: int}>  $points
      * @param  list<array{lat: float, lng: float}>  $polygon
-     * @return array{first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, total_seconds: int}|null
+     * @return array{first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, estimated_seconds_inside: int}|null
      */
     public function visitFor(array $points, array $polygon): ?array
     {
@@ -100,7 +104,7 @@ final class ZoneVisitCalculator
             'last_seen_inside_at' => $lastSeenInsideAt,
             'entries' => $entries,
             'pings_inside' => $pingsInside,
-            'total_seconds' => (int) round($totalSeconds),
+            'estimated_seconds_inside' => (int) round($totalSeconds),
         ];
     }
 
@@ -110,14 +114,15 @@ final class ZoneVisitCalculator
      * @param  list<array{lat: float, lng: float}>  $polygon
      * @return list<int>
      */
-    private function candidateRepIds(array $polygon, CarbonImmutable $day): array
+    private function candidateRepIds(array $polygon, CarbonImmutable $day, User $manager): array
     {
-        [$rangeStart, $rangeEnd] = TrackingDay::utcRange($day);
+        [$rangeStart, $rangeEnd] = TrackingDay::shiftUtcRange($day);
         $box = GeoMath::boundingBox($polygon);
 
         return LocationPing::query()
             ->where('recorded_at', '>=', $rangeStart)
             ->where('recorded_at', '<', $rangeEnd)
+            ->whereIn('sales_rep_id', SalesRep::query()->managedBy($manager)->select('id'))
             ->whereBetween('latitude', [$box['min_lat'], $box['max_lat']])
             ->whereBetween('longitude', [$box['min_lng'], $box['max_lng']])
             ->distinct()

@@ -37,10 +37,10 @@
     </div>
 
     <div class="stats">
-        <div class="card stat"><span class="muted">Shift</span><strong>{{ $firstPing ? $firstPing.' – '.$lastPing : '—' }}</strong></div>
-        <div class="card stat"><span class="muted">Distance walked</span><strong>{{ number_format($analysis->distanceMeters / 1000, 2) }} km</strong></div>
+        <div class="card stat"><span class="muted">First – last ping</span><strong>{{ $firstPing ? $firstPing.' – '.$lastPing : '—' }}</strong></div>
+        <div class="card stat"><span class="muted">Est. distance moved</span><strong>{{ number_format($analysis->distanceMeters / 1000, 2) }} km</strong></div>
         <div class="card stat"><span class="muted">Stops (≥ {{ config('tracking.stop_min_duration_minutes') }} min)</span><strong>{{ $stopCount }}</strong></div>
-        <div class="card stat"><span class="muted">Pings analysed</span><strong>{{ number_format($analysis->pingCount) }}</strong></div>
+        <div class="card stat"><span class="muted">In-shift pings analysed</span><strong>{{ number_format($analysis->pingCount) }}</strong></div>
     </div>
 
     @if ($timeline === [])

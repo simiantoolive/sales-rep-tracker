@@ -6,11 +6,13 @@ use App\Models\SalesRep;
 use App\Services\Tracking\RepDayProcessor;
 use App\Support\TrackingDay;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\Concerns\AuthenticatesTrackingUsers;
 use Tests\Concerns\StoresPings;
 use Tests\TestCase;
 
 class StopReportTest extends TestCase
 {
+    use AuthenticatesTrackingUsers;
     use RefreshDatabase;
     use StoresPings;
 
@@ -19,6 +21,7 @@ class StopReportTest extends TestCase
     public function test_it_returns_only_places_where_the_rep_stayed_fifteen_minutes_or_longer(): void
     {
         $salesRep = SalesRep::factory()->create();
+        $this->actingAsReportsManager($salesRep);
         $this->storeTypicalMorning($salesRep);
 
         $response = $this->getJson(route('api.v1.sales-reps.stops', ['salesRep' => $salesRep, 'date' => self::DATE]));
@@ -39,6 +42,7 @@ class StopReportTest extends TestCase
     public function test_it_serves_processed_days_from_the_summary(): void
     {
         $salesRep = SalesRep::factory()->create();
+        $this->actingAsReportsManager($salesRep);
         $this->storeTypicalMorning($salesRep);
         app(RepDayProcessor::class)->process($salesRep->id, TrackingDay::parse(self::DATE));
 
@@ -55,6 +59,7 @@ class StopReportTest extends TestCase
     {
         $salesRep = SalesRep::factory()->create();
         $otherRep = SalesRep::factory()->create();
+        $this->actingAsReportsManager($salesRep, $otherRep);
         $this->storePings($salesRep, $this->stationary($this->localTimestamp('2026-11-19', 9), 30, 6.9271, 79.8612));
         $this->storePings($otherRep, $this->stationary($this->localTimestamp(self::DATE, 9), 30, 6.9271, 79.8612));
 
@@ -66,6 +71,7 @@ class StopReportTest extends TestCase
     public function test_inaccurate_fixes_are_ignored_by_the_analysis(): void
     {
         $salesRep = SalesRep::factory()->create();
+        $this->actingAsReportsManager($salesRep);
         $this->storePings($salesRep, $this->stationary($this->localTimestamp(self::DATE, 9), 30, 6.9271, 79.8612), accuracyMeters: 500);
 
         $this->getJson(route('api.v1.sales-reps.stops', ['salesRep' => $salesRep, 'date' => self::DATE]))
@@ -74,22 +80,25 @@ class StopReportTest extends TestCase
             ->assertJsonPath('meta.ping_count', 0);
     }
 
-    public function test_the_day_follows_the_business_timezone(): void
+    public function test_the_report_only_uses_pings_recorded_inside_the_local_shift(): void
     {
-        config(['tracking.timezone' => 'Asia/Colombo']);
         $salesRep = SalesRep::factory()->create();
-        // 00:10-00:40 local on the 20th is still the 19th in UTC.
-        $this->storePings($salesRep, $this->stationary($this->localTimestamp(self::DATE, 0, 10), 30, 6.9271, 79.8612));
+        $this->actingAsReportsManager($salesRep);
+        // Stationary 08:30-09:20 Colombo time. Only 09:00-09:20 is in the shift (03:30 UTC onwards).
+        $this->storePings($salesRep, $this->stationary($this->localTimestamp(self::DATE, 8, 30), 50, 6.9271, 79.8612));
 
         $this->getJson(route('api.v1.sales-reps.stops', ['salesRep' => $salesRep, 'date' => self::DATE]))
             ->assertOk()
             ->assertJsonCount(1, 'data')
-            ->assertJsonPath('data.0.arrived_at', '2026-11-20T00:10:00+05:30');
+            ->assertJsonPath('data.0.arrived_at', '2026-11-20T09:00:00+05:30')
+            ->assertJsonPath('data.0.duration_seconds', 20 * 60)
+            ->assertJsonPath('meta.shift', '09:00–17:00 Asia/Colombo');
     }
 
     public function test_date_is_required_and_must_be_formatted(): void
     {
         $salesRep = SalesRep::factory()->create();
+        $this->actingAsReportsManager($salesRep);
 
         $this->getJson(route('api.v1.sales-reps.stops', ['salesRep' => $salesRep]))
             ->assertUnprocessable()
@@ -102,6 +111,8 @@ class StopReportTest extends TestCase
 
     public function test_unknown_rep_returns_not_found(): void
     {
+        $this->actingAsReportsManager();
+
         $this->getJson(route('api.v1.sales-reps.stops', ['salesRep' => 999, 'date' => self::DATE]))
             ->assertNotFound();
     }

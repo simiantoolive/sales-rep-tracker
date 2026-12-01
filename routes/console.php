@@ -13,3 +13,8 @@ Schedule::command('tracking:process-day')
     ->timezone(config('tracking.timezone'))
     ->withoutOverlapping()
     ->onOneServer();
+
+Schedule::command('tracking:rebuild-stale')
+    ->everyFiveMinutes()
+    ->withoutOverlapping()
+    ->onOneServer();

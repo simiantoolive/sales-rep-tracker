@@ -31,6 +31,13 @@
         <env name="SESSION_DRIVER" value="array"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
+        <env name="TRACKING_TIMEZONE" value="Asia/Colombo"/>
+        <env name="TRACKING_SHIFT_START" value="09:00"/>
+        <env name="TRACKING_SHIFT_END" value="17:00"/>
+        <env name="TRACKING_STOP_RADIUS_METERS" value="50"/>
+        <env name="TRACKING_STOP_MIN_DURATION_MINUTES" value="15"/>
+        <env name="TRACKING_MAX_ACCURACY_METERS" value="100"/>
+        <env name="TRACKING_ZONE_MAX_GAP_MINUTES" value="10"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
     </php>
 </phpunit>

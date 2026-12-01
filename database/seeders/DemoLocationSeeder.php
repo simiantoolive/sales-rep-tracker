@@ -10,7 +10,8 @@ use Carbon\CarbonImmutable;
 use Illuminate\Database\Seeder;
 
 /**
- * Generates realistic shifts: walking legs along drifting headings, real
+ * Generates realistic 09:00-17:00 shifts (pings stop at the shift end, as the
+ * phone app must): walking legs along drifting headings, real
  * stops (15-45 min) and short pauses (< 15 min) that must not count as stops,
  * all with GPS jitter. Yesterday is processed into summaries; today stays raw.
  */
@@ -33,8 +34,8 @@ class DemoLocationSeeder extends Seeder
         foreach (SalesRep::query()->orderBy('id')->get() as $salesRep) {
             mt_srand($salesRep->id * 7919);
 
-            $this->generateShift($salesRep, $yesterday->setTime(9, 0), $yesterday->setTime(17, 30));
-            $this->generateShift($salesRep, $today->setTime(9, 0), min($now, $today->setTime(17, 30)));
+            $this->generateShift($salesRep, $yesterday->setTime(9, 0), $yesterday->setTime(17, 0));
+            $this->generateShift($salesRep, $today->setTime(9, 0), min($now, $today->setTime(17, 0)));
 
             $processor->process($salesRep->id, $yesterday);
         }

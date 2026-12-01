@@ -15,7 +15,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
     'first_ping_at',
     'last_ping_at',
     'track_polyline',
-    'is_stale',
+    'source_revision',
     'processed_at',
 ])]
 class RepDaySummary extends Model
@@ -32,7 +32,7 @@ class RepDaySummary extends Model
             'distance_meters' => 'integer',
             'first_ping_at' => 'immutable_datetime',
             'last_ping_at' => 'immutable_datetime',
-            'is_stale' => 'boolean',
+            'source_revision' => 'integer',
             'processed_at' => 'immutable_datetime',
         ];
     }
