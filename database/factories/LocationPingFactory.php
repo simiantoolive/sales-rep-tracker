@@ -3,7 +3,8 @@
 namespace Database\Factories;
 
 use App\Models\LocationPing;
-use App\Models\SalesRep;
+use App\Models\Shift;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
 /**
@@ -14,25 +15,43 @@ class LocationPingFactory extends Factory
     /**
      * Define the model's default state.
      *
+     * The user is always derived from the shift, so `->for($shift)` produces a
+     * ping owned by the shift's rep.
+     *
      * @return array<string, mixed>
      */
     public function definition(): array
     {
         return [
-            'sales_rep_id' => SalesRep::factory(),
-            'recorded_at' => now()->subMinutes(fake()->numberBetween(1, 600))->startOfSecond(),
-            'latitude' => fake()->latitude(6.85, 6.95),
-            'longitude' => fake()->longitude(79.83, 79.90),
-            'accuracy_meters' => fake()->randomFloat(1, 3, 25),
-            'speed_mps' => fake()->randomFloat(2, 0, 2),
+            'shift_id' => Shift::factory()->active(),
+            'user_id' => fn (array $attributes): int => Shift::query()->findOrFail($attributes['shift_id'])->user_id,
+            'reading_id' => fake()->uuid(),
+            'latitude' => fake()->latitude(),
+            'longitude' => fake()->longitude(),
+            'recorded_at' => CarbonImmutable::now()->subMinutes(fake()->numberBetween(1, 30)),
+            'received_at' => fn (array $attributes): CarbonImmutable => CarbonImmutable::parse($attributes['recorded_at'])->addSeconds(fake()->numberBetween(1, 60)),
+            'accuracy_meters' => fake()->randomFloat(1, 3, 50),
+            'speed_mps' => fake()->randomFloat(2, 0, 5),
         ];
     }
 
     /**
-     * A ping with an unusable GPS fix.
+     * Indicate that the phone did not report an accuracy.
      */
-    public function inaccurate(): static
+    public function withoutAccuracy(): static
     {
-        return $this->state(fn (): array => ['accuracy_meters' => 500.0]);
+        return $this->state(fn (array $attributes) => [
+            'accuracy_meters' => null,
+        ]);
+    }
+
+    /**
+     * Indicate that the phone did not report a speed.
+     */
+    public function withoutSpeed(): static
+    {
+        return $this->state(fn (array $attributes) => [
+            'speed_mps' => null,
+        ]);
     }
 }

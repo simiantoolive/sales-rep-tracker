@@ -3,84 +3,92 @@
 namespace App\Support\Geo;
 
 /**
- * Google Encoded Polyline Algorithm Format.
- *
- * Stores a track as a compact ASCII string of delta-encoded coordinates,
- * typically 4-6 bytes per point instead of ~40 bytes per database row.
+ * Google Encoded Polyline Algorithm Format (precision 1e5).
  */
 final class Polyline
 {
-    public const DEFAULT_PRECISION = 6;
-
     /**
-     * @param  iterable<array{lat: float, lng: float}>  $points
+     * Encode an ordered list of [lat, lng] coordinates into a polyline string.
+     *
+     * @param  list<array{0: float, 1: float}>  $points
      */
-    public static function encode(iterable $points, int $precision = self::DEFAULT_PRECISION): string
+    public static function encode(array $points): string
     {
-        $factor = 10 ** $precision;
         $encoded = '';
-        $previousLat = 0;
-        $previousLng = 0;
+        $prevLat = 0;
+        $prevLng = 0;
 
-        foreach ($points as $point) {
-            $lat = (int) round($point['lat'] * $factor);
-            $lng = (int) round($point['lng'] * $factor);
+        foreach ($points as [$lat, $lng]) {
+            $currLat = (int) round($lat * 1e5);
+            $currLng = (int) round($lng * 1e5);
 
-            $encoded .= self::encodeValue($lat - $previousLat).self::encodeValue($lng - $previousLng);
+            $encoded .= self::encodeSigned($currLat - $prevLat);
+            $encoded .= self::encodeSigned($currLng - $prevLng);
 
-            $previousLat = $lat;
-            $previousLng = $lng;
+            $prevLat = $currLat;
+            $prevLng = $currLng;
         }
 
         return $encoded;
     }
 
     /**
-     * @return list<array{lat: float, lng: float}>
+     * Decode a polyline string back into a list of [lat, lng] coordinates.
+     *
+     * @return list<array{0: float, 1: float}>
      */
-    public static function decode(string $encoded, int $precision = self::DEFAULT_PRECISION): array
+    public static function decode(string $encoded): array
     {
-        $factor = 10 ** $precision;
-        $length = strlen($encoded);
+        $points = [];
         $index = 0;
+        $length = strlen($encoded);
         $lat = 0;
         $lng = 0;
-        $points = [];
 
         while ($index < $length) {
-            $lat += self::decodeValue($encoded, $index);
-            $lng += self::decodeValue($encoded, $index);
-
-            $points[] = ['lat' => $lat / $factor, 'lng' => $lng / $factor];
+            $lat += self::decodeSigned($encoded, $index);
+            $lng += self::decodeSigned($encoded, $index);
+            $points[] = [$lat / 1e5, $lng / 1e5];
         }
 
         return $points;
     }
 
-    private static function encodeValue(int $value): string
+    /**
+     * Encode a single signed delta integer.
+     */
+    private static function encodeSigned(int $value): string
     {
-        $value = $value < 0 ? ~($value << 1) : ($value << 1);
+        $v = $value < 0 ? ~($value << 1) : ($value << 1);
         $chunk = '';
 
-        while ($value >= 0x20) {
-            $chunk .= chr((0x20 | ($value & 0x1F)) + 63);
-            $value >>= 5;
+        while ($v >= 0x20) {
+            $chunk .= chr((0x20 | ($v & 0x1F)) + 63);
+            $v >>= 5;
         }
 
-        return $chunk.chr($value + 63);
+        return $chunk.chr($v + 63);
     }
 
-    private static function decodeValue(string $encoded, int &$index): int
+    /**
+     * Decode a single signed delta integer starting at $index.
+     */
+    private static function decodeSigned(string $encoded, int &$index): int
     {
         $result = 0;
         $shift = 0;
+        $length = strlen($encoded);
 
         do {
+            if ($index >= $length) {
+                break;
+            }
+
             $byte = ord($encoded[$index++]) - 63;
             $result |= ($byte & 0x1F) << $shift;
             $shift += 5;
         } while ($byte >= 0x20);
 
-        return ($result & 1) ? ~($result >> 1) : ($result >> 1);
+        return ($result & 1) !== 0 ? ~($result >> 1) : ($result >> 1);
     }
 }

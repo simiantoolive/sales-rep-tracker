@@ -6,19 +6,26 @@ use App\Http\Controllers\Controller;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Validation\ValidationException;
+use Illuminate\Support\Str;
 use Illuminate\View\View;
 
-/**
- * Session login for managers using the tracking pages.
- */
 class LoginController extends Controller
 {
-    public function create(): View
+    /**
+     * Show the administrator login form.
+     */
+    public function create(Request $request): View|RedirectResponse
     {
+        if ($request->user()?->isAdmin()) {
+            return redirect()->route('reports.stops');
+        }
+
         return view('auth.login');
     }
 
+    /**
+     * Authenticate an administrator via session cookies.
+     */
     public function store(Request $request): RedirectResponse
     {
         $credentials = $request->validate([
@@ -26,21 +33,35 @@ class LoginController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        if (! Auth::attempt($credentials, $request->boolean('remember'))) {
-            throw ValidationException::withMessages([
-                'email' => __('auth.failed'),
-            ]);
+        $email = Str::lower(trim($credentials['email']));
+
+        if (! Auth::guard('web')->attempt(['email' => $email, 'password' => $credentials['password']])) {
+            return back()
+                ->withErrors(['email' => __('auth.failed')])
+                ->onlyInput('email');
+        }
+
+        if (! $request->user()?->isAdmin()) {
+            Auth::guard('web')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            return back()
+                ->withErrors(['email' => 'Administrator access is required to view reports.'])
+                ->onlyInput('email');
         }
 
         $request->session()->regenerate();
 
-        return redirect()->intended(route('sales-reps.index'));
+        return redirect()->intended(route('reports.stops'));
     }
 
+    /**
+     * Log the user out and invalidate their session.
+     */
     public function destroy(Request $request): RedirectResponse
     {
         Auth::guard('web')->logout();
-
         $request->session()->invalidate();
         $request->session()->regenerateToken();
 

@@ -3,88 +3,63 @@
 namespace App\Support\Geo;
 
 /**
- * Iterative Douglas-Peucker line simplification with a tolerance in meters.
+ * Iterative Douglas–Peucker polyline simplification in metres.
  */
 final class TrackSimplifier
 {
-    private const METERS_PER_DEGREE = 111320.0;
-
     /**
-     * @template TPoint of array{lat: float, lng: float}
+     * Simplify an ordered list of [lat, lng] coordinates while preserving endpoints.
      *
-     * @param  list<TPoint>  $points
-     * @return list<TPoint>
+     * @param  list<array{0: float, 1: float}>  $points
+     * @return list<array{0: float, 1: float}>
      */
-    public static function simplify(array $points, float $toleranceMeters): array
+    public static function simplify(array $points, float $toleranceMeters = 10.0): array
     {
-        $pointCount = count($points);
+        $count = count($points);
 
-        if ($pointCount < 3) {
+        if ($count <= 2 || $toleranceMeters <= 0.0) {
             return $points;
         }
 
-        $shouldKeep = array_fill(0, $pointCount, false);
-        $shouldKeep[0] = true;
-        $shouldKeep[$pointCount - 1] = true;
-        $pendingRanges = [[0, $pointCount - 1]];
+        $keep = array_fill(0, $count, false);
+        $keep[0] = true;
+        $keep[$count - 1] = true;
 
-        while ($pendingRanges !== []) {
-            [$startIndex, $endIndex] = array_pop($pendingRanges);
-            $furthestDistance = 0.0;
-            $furthestIndex = null;
+        $stack = [[0, $count - 1]];
 
-            for ($index = $startIndex + 1; $index < $endIndex; $index++) {
-                $distance = self::distanceToSegment($points[$index], $points[$startIndex], $points[$endIndex]);
+        while ($stack !== []) {
+            [$startIdx, $endIdx] = array_pop($stack);
 
-                if ($distance > $furthestDistance) {
-                    $furthestDistance = $distance;
-                    $furthestIndex = $index;
+            $maxDistance = -1.0;
+            $farthestIdx = $startIdx;
+
+            for ($i = $startIdx + 1; $i < $endIdx; $i++) {
+                $distance = GeoMath::perpendicularDistanceMeters(
+                    $points[$i],
+                    $points[$startIdx],
+                    $points[$endIdx],
+                );
+
+                if ($distance > $maxDistance) {
+                    $maxDistance = $distance;
+                    $farthestIdx = $i;
                 }
             }
 
-            if ($furthestIndex !== null && $furthestDistance > $toleranceMeters) {
-                $shouldKeep[$furthestIndex] = true;
-                $pendingRanges[] = [$startIndex, $furthestIndex];
-                $pendingRanges[] = [$furthestIndex, $endIndex];
+            if ($maxDistance > $toleranceMeters) {
+                $keep[$farthestIdx] = true;
+                $stack[] = [$startIdx, $farthestIdx];
+                $stack[] = [$farthestIdx, $endIdx];
             }
         }
 
         $simplified = [];
-
-        foreach ($points as $index => $point) {
-            if ($shouldKeep[$index]) {
-                $simplified[] = $point;
+        for ($i = 0; $i < $count; $i++) {
+            if ($keep[$i]) {
+                $simplified[] = $points[$i];
             }
         }
 
         return $simplified;
-    }
-
-    /**
-     * Distance in meters from a point to a segment, using a local
-     * equirectangular projection (accurate over short distances).
-     *
-     * @param  array{lat: float, lng: float}  $point
-     * @param  array{lat: float, lng: float}  $segmentStart
-     * @param  array{lat: float, lng: float}  $segmentEnd
-     */
-    private static function distanceToSegment(array $point, array $segmentStart, array $segmentEnd): float
-    {
-        $metersPerDegreeLng = self::METERS_PER_DEGREE * cos(deg2rad($segmentStart['lat']));
-
-        $pointX = ($point['lng'] - $segmentStart['lng']) * $metersPerDegreeLng;
-        $pointY = ($point['lat'] - $segmentStart['lat']) * self::METERS_PER_DEGREE;
-        $endX = ($segmentEnd['lng'] - $segmentStart['lng']) * $metersPerDegreeLng;
-        $endY = ($segmentEnd['lat'] - $segmentStart['lat']) * self::METERS_PER_DEGREE;
-
-        $segmentLengthSquared = $endX ** 2 + $endY ** 2;
-
-        if ($segmentLengthSquared === 0.0) {
-            return hypot($pointX, $pointY);
-        }
-
-        $projection = max(0.0, min(1.0, ($pointX * $endX + $pointY * $endY) / $segmentLengthSquared));
-
-        return hypot($pointX - $projection * $endX, $pointY - $projection * $endY);
     }
 }

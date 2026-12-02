@@ -2,146 +2,315 @@
 
 namespace App\Services\Tracking;
 
-use App\Models\LocationPing;
-use App\Models\SalesRep;
+use App\Models\Shift;
+use App\Models\User;
 use App\Support\TrackingDay;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 /**
- * Idempotent, atomic batch ingestion of device pings.
- *
- * The whole batch and the revision bump of every affected day are written in
- * ONE transaction: either all new pings are stored and every affected summary
- * is invalidated, or nothing is. Rebuilds are queued only after commit.
+ * Atomically ingests batches of raw GPS readings for a shift, detects
+ * duplicate retries vs. conflicting reading_id reuse, increments affected
+ * `rep_day_revisions`, and marks matching `rep_day_summaries` stale.
  */
-final class LocationIngestor
+class LocationIngestor
 {
     private const INSERT_CHUNK_SIZE = 500;
 
-    public function __construct(
-        private RepDayRevisions $revisions,
-        private RepDayRebuildDispatcher $rebuildDispatcher,
-    ) {}
-
     /**
-     * Pings must already be validated (coordinates, timestamps, shift window,
-     * no conflicting timestamps inside the batch).
+     * Ingest a validated batch of GPS readings for the given user and shift.
      *
-     * @param  list<array{latitude: float|string, longitude: float|string, recorded_at: string, accuracy_meters?: float|string|null, speed_mps?: float|string|null}>  $pings
-     * @return array{received: int, stored: int, duplicates: int, conflicts: int, conflicting_indexes: list<int>}
+     * @param  list<array{
+     *     reading_id: string,
+     *     latitude: float|int|string,
+     *     longitude: float|int|string,
+     *     recorded_at: string|CarbonImmutable,
+     *     accuracy_meters?: float|int|string|null,
+     *     speed_mps?: float|int|string|null,
+     *     received_at?: string|CarbonImmutable|null
+     * }>  $readings
+     *
+     * @throws ConflictingReadingException
      */
-    public function ingest(SalesRep $salesRep, array $pings): array
-    {
-        $rowsByTimestamp = [];
-        $indexByTimestamp = [];
+    public function ingest(
+        User $user,
+        Shift $shift,
+        array $readings,
+        ?CarbonImmutable $receivedAt = null,
+    ): IngestResult {
+        $receivedCount = count($readings);
 
-        foreach ($pings as $index => $ping) {
-            $recordedAt = CarbonImmutable::parse($ping['recorded_at'])->utc()->startOfSecond();
-            $timestamp = $recordedAt->format(TrackingDay::STORAGE_FORMAT);
+        if ($receivedCount === 0) {
+            return new IngestResult(0, 0, 0, []);
+        }
 
-            if (isset($rowsByTimestamp[$timestamp])) {
+        $serverReceivedAt = ($receivedAt ?? CarbonImmutable::now('UTC'))->utc();
+
+        // 1. Canonicalise and deduplicate within the incoming payload.
+        $uniqueByReadingId = [];
+        $inBatchDuplicates = 0;
+        $conflictingIds = [];
+
+        foreach ($readings as $raw) {
+            $item = $this->normalizeReading($raw, $user->id, $shift->id, $serverReceivedAt);
+            $id = $item['reading_id'];
+
+            if (isset($uniqueByReadingId[$id])) {
+                if (! $this->readingsMatch($uniqueByReadingId[$id], $item)) {
+                    $conflictingIds[$id] = true;
+                } else {
+                    $inBatchDuplicates++;
+                }
+
                 continue;
             }
 
-            $indexByTimestamp[$timestamp] = $index;
-            $rowsByTimestamp[$timestamp] = [
-                'sales_rep_id' => $salesRep->id,
-                'recorded_at' => $timestamp,
-                'latitude' => round((float) $ping['latitude'], 6),
-                'longitude' => round((float) $ping['longitude'], 6),
-                'accuracy_meters' => isset($ping['accuracy_meters']) ? (float) $ping['accuracy_meters'] : null,
-                'speed_mps' => isset($ping['speed_mps']) ? (float) $ping['speed_mps'] : null,
-                'local_date' => TrackingDay::localDateOf($recordedAt),
-            ];
+            $uniqueByReadingId[$id] = $item;
         }
 
-        $outcome = DB::transaction(function () use ($salesRep, $rowsByTimestamp, $indexByTimestamp): array {
-            $existing = $this->existingPings($salesRep->id, array_keys($rowsByTimestamp));
-            $newRows = [];
-            $conflictingIndexes = [];
+        if ($conflictingIds !== []) {
+            throw new ConflictingReadingException(array_keys($conflictingIds));
+        }
 
-            foreach ($rowsByTimestamp as $timestamp => $row) {
-                if (! isset($existing[$timestamp])) {
-                    $newRows[] = $row;
-                } elseif (! $this->sameCoordinates($existing[$timestamp], $row)) {
-                    $conflictingIndexes[] = $indexByTimestamp[$timestamp];
+        return DB::transaction(function () use (
+            $user,
+            $shift,
+            $receivedCount,
+            $inBatchDuplicates,
+            $uniqueByReadingId,
+            $serverReceivedAt,
+        ): IngestResult {
+            $readingIds = array_keys($uniqueByReadingId);
+
+            // 2. Check existing rows for this user to distinguish safe retries from conflicts.
+            $existingRows = $this->fetchExistingReadings($user->id, $readingIds);
+            $dbDuplicates = 0;
+            $toInsert = [];
+            $conflicts = [];
+
+            foreach ($uniqueByReadingId as $id => $incoming) {
+                if (isset($existingRows[$id])) {
+                    if (! $this->readingsMatch($existingRows[$id], $incoming)) {
+                        $conflicts[] = $id;
+                    } else {
+                        $dbDuplicates++;
+                    }
+
+                    continue;
+                }
+
+                $toInsert[$id] = $incoming;
+            }
+
+            if ($conflicts !== []) {
+                throw new ConflictingReadingException($conflicts);
+            }
+
+            // 3. Batch-insert new readings; if a concurrent request raced on the same
+            //    reading_id, re-check the persisted rows to reject any conflicting race.
+            $insertedCount = 0;
+            $insertedDates = [];
+
+            if ($toInsert !== []) {
+                $dbRows = [];
+                foreach ($toInsert as $item) {
+                    $dbRows[] = [
+                        'user_id' => $item['user_id'],
+                        'shift_id' => $item['shift_id'],
+                        'reading_id' => $item['reading_id'],
+                        'latitude' => $item['latitude'],
+                        'longitude' => $item['longitude'],
+                        'recorded_at' => $item['recorded_at']->format('Y-m-d H:i:sP'),
+                        'received_at' => $item['received_at']->format('Y-m-d H:i:sP'),
+                        'accuracy_meters' => $item['accuracy_meters'],
+                        'speed_mps' => $item['speed_mps'],
+                    ];
+                }
+
+                foreach (array_chunk($dbRows, self::INSERT_CHUNK_SIZE) as $chunk) {
+                    $insertedCount += DB::table('location_pings')->insertOrIgnore($chunk);
+                }
+
+                $racedDuplicates = count($toInsert) - $insertedCount;
+
+                if ($racedDuplicates > 0) {
+                    $persisted = $this->fetchExistingReadings($user->id, array_keys($toInsert));
+                    $racedConflicts = [];
+
+                    foreach ($toInsert as $id => $incoming) {
+                        if (isset($persisted[$id]) && ! $this->readingsMatch($persisted[$id], $incoming)) {
+                            $racedConflicts[] = $id;
+                        }
+                    }
+
+                    if ($racedConflicts !== []) {
+                        throw new ConflictingReadingException($racedConflicts);
+                    }
+
+                    $dbDuplicates += $racedDuplicates;
+                }
+
+                // 4. Only bump revisions and mark summaries stale when at least one new row was stored.
+                if ($insertedCount > 0) {
+                    foreach ($toInsert as $item) {
+                        $date = TrackingDay::dateFor($item['recorded_at']);
+                        $insertedDates[$date] = true;
+                    }
+
+                    $affectedDates = array_keys($insertedDates);
+                    sort($affectedDates);
+
+                    $nowTimestamp = $serverReceivedAt->format('Y-m-d H:i:sP');
+
+                    foreach ($affectedDates as $trackedOn) {
+                        DB::statement(
+                            'INSERT INTO rep_day_revisions (user_id, shift_id, tracked_on, revision, created_at, updated_at)
+                             VALUES (?, ?, ?, 1, ?, ?)
+                             ON CONFLICT (shift_id, tracked_on)
+                             DO UPDATE SET revision = rep_day_revisions.revision + 1, updated_at = EXCLUDED.updated_at',
+                            [$user->id, $shift->id, $trackedOn, $nowTimestamp, $nowTimestamp],
+                        );
+
+                        DB::table('rep_day_summaries')
+                            ->where('shift_id', $shift->id)
+                            ->where('tracked_on', $trackedOn)
+                            ->update([
+                                'is_stale' => true,
+                                'updated_at' => $nowTimestamp,
+                            ]);
+                    }
                 }
             }
 
-            $stored = 0;
+            $affectedDatesList = array_keys($insertedDates);
+            sort($affectedDatesList);
 
-            foreach (array_chunk($newRows, self::INSERT_CHUNK_SIZE) as $chunk) {
-                $stored += LocationPing::query()->insertOrIgnore(array_map(
-                    fn (array $row): array => array_diff_key($row, ['local_date' => true]),
-                    $chunk,
-                ));
-            }
-
-            $affectedDates = array_values(array_unique(array_column($newRows, 'local_date')));
-            $this->revisions->bump($salesRep->id, $affectedDates);
-
-            return ['stored' => $stored, 'conflicting_indexes' => $conflictingIndexes];
+            return new IngestResult(
+                received: $receivedCount,
+                inserted: $insertedCount,
+                duplicates: $inBatchDuplicates + $dbDuplicates,
+                affectedDates: $affectedDatesList,
+            );
         });
+    }
 
-        $this->queueRebuilds($salesRep, array_values(array_unique(array_column($rowsByTimestamp, 'local_date'))));
+    /**
+     * Normalise an incoming reading into canonical comparison & insert form.
+     *
+     * @param  array<string, mixed>  $raw
+     * @return array{
+     *     user_id: int,
+     *     shift_id: int,
+     *     reading_id: string,
+     *     latitude: string,
+     *     longitude: string,
+     *     recorded_at: CarbonImmutable,
+     *     received_at: CarbonImmutable,
+     *     accuracy_meters: float|null,
+     *     speed_mps: float|null
+     * }
+     */
+    private function normalizeReading(
+        array $raw,
+        int $userId,
+        int $shiftId,
+        CarbonImmutable $serverReceivedAt,
+    ): array {
+        $recordedAt = $raw['recorded_at'] instanceof CarbonImmutable
+            ? $raw['recorded_at']->utc()
+            : CarbonImmutable::parse((string) $raw['recorded_at'])->utc();
 
-        $received = count($pings);
-        $conflicts = count($outcome['conflicting_indexes']);
+        $receivedAt = isset($raw['received_at'])
+            ? ($raw['received_at'] instanceof CarbonImmutable
+                ? $raw['received_at']->utc()
+                : CarbonImmutable::parse((string) $raw['received_at'])->utc())
+            : $serverReceivedAt;
 
         return [
-            'received' => $received,
-            'stored' => $outcome['stored'],
-            'duplicates' => $received - $outcome['stored'] - $conflicts,
-            'conflicts' => $conflicts,
-            'conflicting_indexes' => $outcome['conflicting_indexes'],
+            'user_id' => $userId,
+            'shift_id' => $shiftId,
+            'reading_id' => strtolower((string) $raw['reading_id']),
+            'latitude' => number_format((float) $raw['latitude'], 6, '.', ''),
+            'longitude' => number_format((float) $raw['longitude'], 6, '.', ''),
+            'recorded_at' => $recordedAt,
+            'received_at' => $receivedAt,
+            'accuracy_meters' => array_key_exists('accuracy_meters', $raw) && $raw['accuracy_meters'] !== null
+                ? (float) $raw['accuracy_meters']
+                : null,
+            'speed_mps' => array_key_exists('speed_mps', $raw) && $raw['speed_mps'] !== null
+                ? (float) $raw['speed_mps']
+                : null,
         ];
     }
 
     /**
-     * Runs after commit for every date in the batch, including duplicate-only
-     * retries, so a rebuild whose earlier dispatch failed is requested again.
+     * Fetch existing rows for the given user and reading IDs, keyed by lowercase UUID.
      *
-     * @param  list<string>  $dates
+     * @param  list<string>  $readingIds
+     * @return array<string, array{
+     *     shift_id: int,
+     *     latitude: string,
+     *     longitude: string,
+     *     recorded_at: CarbonImmutable,
+     *     accuracy_meters: float|null,
+     *     speed_mps: float|null
+     * }>
      */
-    private function queueRebuilds(SalesRep $salesRep, array $dates): void
-    {
-        foreach ($dates as $date) {
-            if ($this->revisions->needsRebuild($salesRep->id, $date)) {
-                $this->rebuildDispatcher->dispatch($salesRep->id, $date);
-            }
-        }
-    }
-
-    /**
-     * @param  list<string>  $timestamps
-     * @return array<string, object{latitude: mixed, longitude: mixed}>
-     */
-    private function existingPings(int $salesRepId, array $timestamps): array
+    private function fetchExistingReadings(int $userId, array $readingIds): array
     {
         $existing = [];
 
-        foreach (array_chunk($timestamps, self::INSERT_CHUNK_SIZE) as $chunk) {
-            LocationPing::query()
-                ->toBase()
-                ->where('sales_rep_id', $salesRepId)
-                ->whereIn('recorded_at', $chunk)
-                ->get(['recorded_at', 'latitude', 'longitude'])
-                ->each(function (object $row) use (&$existing): void {
-                    $existing[substr((string) $row->recorded_at, 0, 19)] = $row;
-                });
+        foreach (array_chunk($readingIds, self::INSERT_CHUNK_SIZE) as $chunk) {
+            $rows = DB::table('location_pings')
+                ->where('user_id', $userId)
+                ->whereIn('reading_id', $chunk)
+                ->get(['shift_id', 'reading_id', 'latitude', 'longitude', 'recorded_at', 'accuracy_meters', 'speed_mps']);
+
+            foreach ($rows as $row) {
+                $existing[strtolower((string) $row->reading_id)] = [
+                    'shift_id' => (int) $row->shift_id,
+                    'latitude' => number_format((float) $row->latitude, 6, '.', ''),
+                    'longitude' => number_format((float) $row->longitude, 6, '.', ''),
+                    'recorded_at' => CarbonImmutable::parse((string) $row->recorded_at)->utc(),
+                    'accuracy_meters' => $row->accuracy_meters !== null ? (float) $row->accuracy_meters : null,
+                    'speed_mps' => $row->speed_mps !== null ? (float) $row->speed_mps : null,
+                ];
+            }
         }
 
         return $existing;
     }
 
     /**
-     * @param  object{latitude: mixed, longitude: mixed}  $stored
-     * @param  array{latitude: float, longitude: float}  $incoming
+     * Determine whether two canonical readings carry identical payload data
+     * (excluding server-assigned `received_at`).
+     *
+     * @param  array<string, mixed>  $a
+     * @param  array<string, mixed>  $b
      */
-    private function sameCoordinates(object $stored, array $incoming): bool
+    private function readingsMatch(array $a, array $b): bool
     {
-        return round((float) $stored->latitude, 6) === $incoming['latitude']
-            && round((float) $stored->longitude, 6) === $incoming['longitude'];
+        return $a['shift_id'] === $b['shift_id']
+            && $a['latitude'] === $b['latitude']
+            && $a['longitude'] === $b['longitude']
+            && $a['recorded_at']->format('Y-m-d H:i:s') === $b['recorded_at']->format('Y-m-d H:i:s')
+            && $this->nullableFloatsEqual($a['accuracy_meters'], $b['accuracy_meters'])
+            && $this->nullableFloatsEqual($a['speed_mps'], $b['speed_mps']);
+    }
+
+    /**
+     * Compare two nullable floats within floating-point tolerance.
+     */
+    private function nullableFloatsEqual(?float $a, ?float $b): bool
+    {
+        if ($a === null && $b === null) {
+            return true;
+        }
+
+        if ($a === null || $b === null) {
+            return false;
+        }
+
+        return abs($a - $b) < 1e-6;
     }
 }

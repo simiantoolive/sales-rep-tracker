@@ -2,38 +2,49 @@
 
 namespace App\Http\Resources;
 
-use App\Models\SalesRep;
 use App\Support\TrackingDay;
-use Carbon\CarbonInterval;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
 
 /**
- * @property-read array{sales_rep: SalesRep, first_entered_at: int, last_seen_inside_at: int, entries: int, pings_inside: int, estimated_seconds_inside: int} $resource
+ * Formats one representative's zone visit summary in a Zone Report.
  */
 class ZoneVisitResource extends JsonResource
 {
     /**
      * Transform the resource into an array.
      *
-     * @return array<string, mixed>
+     * @return array{
+     *     user_id: int,
+     *     name: string,
+     *     email: string,
+     *     total_seconds: int,
+     *     visit_count: int,
+     *     first_entered_at: string,
+     *     last_exited_at: string,
+     *     first_entered_at_local: string,
+     *     last_exited_at_local: string
+     * }
      */
     public function toArray(Request $request): array
     {
-        $salesRep = $this->resource['sales_rep'];
+        $timezone = TrackingDay::businessTimezone();
+        /** @var CarbonImmutable $firstEntered */
+        $firstEntered = $this->resource['first_entered_at'];
+        /** @var CarbonImmutable $lastExited */
+        $lastExited = $this->resource['last_exited_at'];
 
         return [
-            'sales_rep' => [
-                'id' => $salesRep->id,
-                'name' => $salesRep->name,
-                'employee_code' => $salesRep->employee_code,
-            ],
-            'first_entered_at' => TrackingDay::localTime($this->resource['first_entered_at'])->toIso8601String(),
-            'last_seen_inside_at' => TrackingDay::localTime($this->resource['last_seen_inside_at'])->toIso8601String(),
-            'entries' => $this->resource['entries'],
-            'pings_inside' => $this->resource['pings_inside'],
-            'estimated_seconds_inside' => $this->resource['estimated_seconds_inside'],
-            'estimated_time_inside_human' => CarbonInterval::seconds($this->resource['estimated_seconds_inside'])->cascade()->forHumans(['short' => true]),
+            'user_id' => $this->resource['user_id'],
+            'name' => $this->resource['name'],
+            'email' => $this->resource['email'],
+            'total_seconds' => $this->resource['total_seconds'],
+            'visit_count' => $this->resource['visit_count'],
+            'first_entered_at' => $firstEntered->utc()->toIso8601ZuluString(),
+            'last_exited_at' => $lastExited->utc()->toIso8601ZuluString(),
+            'first_entered_at_local' => $firstEntered->setTimezone($timezone)->toIso8601String(),
+            'last_exited_at_local' => $lastExited->setTimezone($timezone)->toIso8601String(),
         ];
     }
 }

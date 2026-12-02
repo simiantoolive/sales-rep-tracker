@@ -3,147 +3,125 @@
 namespace App\Services\Tracking;
 
 use App\Support\Geo\GeoMath;
-use Illuminate\Container\Attributes\Config;
+use Carbon\CarbonImmutable;
 
 /**
- * Finds places where a rep stayed within a radius for at least a minimum duration.
+ * Detects stationary stops from chronologically ordered GPS readings.
  *
- * A cluster of consecutive points is grown one point at a time. A point is
- * accepted only if, after adding it, EVERY member of the cluster is still
- * within the radius of the cluster's new centroid. This invariant means the
- * reported centre of a stop is always within the radius of all its points,
- * so slow drift cannot "drag" the centroid along and turn movement into a
- * stop. A cluster spanning the minimum duration becomes a stop; otherwise the
- * window slides forward by one point.
+ * A stop is emitted only when:
+ * 1. Every reading in the window lies within `radiusMeters` of the window's
+ *    centroid (preventing a drifting centroid from misclassifying slow movement).
+ * 2. No consecutive gap inside the window exceeds `maxGapSeconds` (preventing
+ *    telemetry blackouts from being treated as stationary stops).
+ * 3. Total elapsed time from the first to last reading in the window is at
+ *    least `minDurationSeconds`.
  */
-final class StopDetector
+class StopDetector
 {
     /**
-     * Reported centres are rounded to 6 decimals (~0.08 m worst case), so
-     * clusters are built against a slightly smaller radius to keep the
-     * guarantee true for the rounded coordinates that are returned.
+     * Find non-overlapping qualifying stops in an ordered list of GPS points.
+     *
+     * @param  list<array{lat: float, lng: float, recorded_at: CarbonImmutable}>  $points
+     * @return list<array{start_index: int, end_index: int, latitude: float, longitude: float}>
      */
-    private const ROUNDING_MARGIN_METERS = 0.1;
+    public function detect(
+        array $points,
+        ?float $radiusMeters = null,
+        ?int $minDurationSeconds = null,
+        ?int $maxGapSeconds = null,
+    ): array {
+        $radius = $radiusMeters ?? (float) config('tracking.stops.radius_meters', 50.0);
+        $minDuration = $minDurationSeconds ?? (int) config('tracking.stops.min_duration_seconds', 900);
+        $maxGap = $maxGapSeconds ?? (int) config('tracking.stops.max_gap_seconds', 300);
 
-    public function __construct(
-        #[Config('tracking.stop_radius_meters')] private float $radiusMeters,
-        #[Config('tracking.stop_min_duration_minutes')] private int $minDurationMinutes,
-    ) {}
+        $count = count($points);
+        if ($count < 2) {
+            return [];
+        }
 
-    /**
-     * @param  list<array{lat: float, lng: float, at: int}>  $points  Chronologically ordered points.
-     * @return list<array{start_index: int, end_index: int, started_at: int, ended_at: int, lat: float, lng: float, point_count: int}>
-     */
-    public function detect(array $points): array
-    {
-        $minDurationSeconds = $this->minDurationMinutes * 60;
-        $pointCount = count($points);
         $stops = [];
-        $startIndex = 0;
+        $i = 0;
 
-        while ($startIndex < $pointCount) {
-            $cluster = $this->growCluster($points, $startIndex);
-            $endIndex = $cluster['end_index'];
-            $duration = $points[$endIndex]['at'] - $points[$startIndex]['at'];
+        while ($i < $count - 1) {
+            $sumLat = $points[$i]['lat'];
+            $sumLng = $points[$i]['lng'];
+            $bestEnd = $i;
+            $bestLat = $sumLat;
+            $bestLng = $sumLng;
 
-            if ($duration >= $minDurationSeconds) {
+            for ($candidate = $i + 1; $candidate < $count; $candidate++) {
+                $gap = $points[$candidate]['recorded_at']->getTimestamp()
+                    - $points[$candidate - 1]['recorded_at']->getTimestamp();
+
+                if ($gap > $maxGap) {
+                    break;
+                }
+
+                $sumLat += $points[$candidate]['lat'];
+                $sumLng += $points[$candidate]['lng'];
+                $windowSize = $candidate - $i + 1;
+                $candLat = $sumLat / $windowSize;
+                $candLng = $sumLng / $windowSize;
+
+                if (! $this->allPointsWithinRadius($points, $i, $candidate, $candLat, $candLng, $radius)) {
+                    break;
+                }
+
+                $bestEnd = $candidate;
+                $bestLat = $candLat;
+                $bestLng = $candLng;
+            }
+
+            $duration = $points[$bestEnd]['recorded_at']->getTimestamp()
+                - $points[$i]['recorded_at']->getTimestamp();
+
+            if ($bestEnd > $i && $duration >= $minDuration) {
                 $stops[] = [
-                    'start_index' => $startIndex,
-                    'end_index' => $endIndex,
-                    'started_at' => $points[$startIndex]['at'],
-                    'ended_at' => $points[$endIndex]['at'],
-                    'lat' => $cluster['lat'],
-                    'lng' => $cluster['lng'],
-                    'point_count' => $endIndex - $startIndex + 1,
+                    'start_index' => $i,
+                    'end_index' => $bestEnd,
+                    'latitude' => round($bestLat, 6),
+                    'longitude' => round($bestLng, 6),
                 ];
 
-                $startIndex = $endIndex + 1;
-            } else {
-                $startIndex++;
+                $i = $bestEnd + 1;
+
+                continue;
             }
+
+            $i++;
         }
 
         return $stops;
     }
 
-    public function radiusMeters(): float
-    {
-        return $this->radiusMeters;
-    }
-
-    public function minDurationMinutes(): int
-    {
-        return $this->minDurationMinutes;
-    }
-
     /**
-     * Grows the longest cluster starting at $startIndex whose members all lie
-     * within the radius of its centroid.
+     * Verify that every point in `$points[$start..$end]` is within `$radiusMeters`
+     * of the candidate centroid `($centerLat, $centerLng)`.
      *
-     * To avoid re-measuring every member on each step, an upper bound on the
-     * members' distance to the centroid is tracked: when the centroid shifts
-     * by d, no member can be more than (bound + d) away (triangle inequality).
-     * Members are only re-measured exactly when that bound exceeds the radius.
-     *
-     * @param  list<array{lat: float, lng: float, at: int}>  $points
-     * @return array{end_index: int, lat: float, lng: float}
+     * @param  list<array{lat: float, lng: float, recorded_at: CarbonImmutable}>  $points
      */
-    private function growCluster(array $points, int $startIndex): array
-    {
-        $radius = $this->radiusMeters - self::ROUNDING_MARGIN_METERS;
-        $pointCount = count($points);
-        $latitudeSum = $points[$startIndex]['lat'];
-        $longitudeSum = $points[$startIndex]['lng'];
-        $centroidLat = $latitudeSum;
-        $centroidLng = $longitudeSum;
-        $clusterSize = 1;
-        $distanceBound = 0.0;
-        $nextIndex = $startIndex + 1;
+    private function allPointsWithinRadius(
+        array $points,
+        int $start,
+        int $end,
+        float $centerLat,
+        float $centerLng,
+        float $radiusMeters,
+    ): bool {
+        // Check newest point first (most likely to fail when exiting a stop).
+        for ($k = $end; $k >= $start; $k--) {
+            $distance = GeoMath::haversineMeters(
+                $points[$k]['lat'],
+                $points[$k]['lng'],
+                $centerLat,
+                $centerLng,
+            );
 
-        while ($nextIndex < $pointCount) {
-            $candidate = $points[$nextIndex];
-            $candidateLat = ($latitudeSum + $candidate['lat']) / ($clusterSize + 1);
-            $candidateLng = ($longitudeSum + $candidate['lng']) / ($clusterSize + 1);
-
-            $newPointDistance = GeoMath::distanceMeters($candidateLat, $candidateLng, $candidate['lat'], $candidate['lng']);
-
-            if ($newPointDistance > $radius) {
-                break;
+            if ($distance > $radiusMeters) {
+                return false;
             }
-
-            $memberBound = $distanceBound + GeoMath::distanceMeters($centroidLat, $centroidLng, $candidateLat, $candidateLng);
-
-            if ($memberBound > $radius) {
-                $memberBound = $this->furthestMemberDistance($points, $startIndex, $nextIndex - 1, $candidateLat, $candidateLng);
-
-                if ($memberBound > $radius) {
-                    break;
-                }
-            }
-
-            $latitudeSum += $candidate['lat'];
-            $longitudeSum += $candidate['lng'];
-            $clusterSize++;
-            $centroidLat = $candidateLat;
-            $centroidLng = $candidateLng;
-            $distanceBound = max($memberBound, $newPointDistance);
-            $nextIndex++;
         }
 
-        return ['end_index' => $nextIndex - 1, 'lat' => $centroidLat, 'lng' => $centroidLng];
-    }
-
-    /**
-     * @param  list<array{lat: float, lng: float, at: int}>  $points
-     */
-    private function furthestMemberDistance(array $points, int $fromIndex, int $toIndex, float $lat, float $lng): float
-    {
-        $furthest = 0.0;
-
-        for ($index = $fromIndex; $index <= $toIndex; $index++) {
-            $furthest = max($furthest, GeoMath::distanceMeters($lat, $lng, $points[$index]['lat'], $points[$index]['lng']));
-        }
-
-        return $furthest;
+        return true;
     }
 }

@@ -3,44 +3,41 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
-use App\Http\Requests\StopReportRequest;
+use App\Http\Requests\Api\V1\StopReportRequest;
 use App\Http\Resources\StopResource;
-use App\Models\SalesRep;
-use App\Services\Tracking\DayReportService;
-use App\Services\Tracking\StopDetector;
-use App\Support\TrackingDay;
-use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use App\Http\Resources\UserResource;
+use App\Models\User;
+use App\Services\Tracking\StopReportService;
+use Illuminate\Http\JsonResponse;
 
 class StopReportController extends Controller
 {
     /**
-     * Places where the rep stayed put (within the stop radius) for the minimum duration or longer.
+     * Return qualifying stops and shift routes for a representative on a business date.
      */
     public function __invoke(
         StopReportRequest $request,
-        SalesRep $salesRep,
-        DayReportService $dayReports,
-        StopDetector $stopDetector,
-    ): AnonymousResourceCollection {
-        $day = $request->day();
-        $analysis = $dayReports->forDay($salesRep, $day);
+        User $user,
+        StopReportService $service,
+    ): JsonResponse {
+        $date = $request->string('date')->toString();
+        $report = $service->forRepOnDate($user, $date);
 
-        return StopResource::collection($analysis->stops())->additional([
-            'meta' => [
-                'sales_rep' => [
-                    'id' => $salesRep->id,
-                    'name' => $salesRep->name,
-                    'employee_code' => $salesRep->employee_code,
-                ],
-                'date' => $day->toDateString(),
-                'timezone' => TrackingDay::timezone(),
-                'shift' => TrackingDay::shiftLabel(),
-                'criteria' => [
-                    'radius_meters' => $stopDetector->radiusMeters(),
-                    'min_duration_minutes' => $stopDetector->minDurationMinutes(),
-                ],
-                'ping_count' => $analysis->pingCount,
-                'source' => $analysis->source,
+        return response()->json([
+            'data' => [
+                'rep' => new UserResource($report['rep']),
+                'date' => $report['date'],
+                'timezone' => $report['timezone'],
+                'stops' => StopResource::collection($report['stops']),
+                'routes' => array_map(static fn (array $route): array => [
+                    'shift_id' => $route['shift_id'],
+                    'started_at' => $route['started_at']->utc()->toIso8601ZuluString(),
+                    'ended_at' => $route['ended_at']?->utc()->toIso8601ZuluString(),
+                    'track_polyline' => $route['track_polyline'],
+                    'ping_count' => $route['ping_count'],
+                    'distance_meters' => $route['distance_meters'],
+                    'source' => $route['source'],
+                ], $report['routes']),
             ],
         ]);
     }

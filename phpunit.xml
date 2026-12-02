@@ -23,21 +23,16 @@
         <env name="BCRYPT_ROUNDS" value="4"/>
         <env name="BROADCAST_CONNECTION" value="null"/>
         <env name="CACHE_STORE" value="array"/>
-        <env name="DB_CONNECTION" value="sqlite"/>
-        <env name="DB_DATABASE" value=":memory:"/>
-        <env name="DB_URL" value=""/>
+        <!-- Tests always use the separate PostgreSQL test database, never the dev database.
+             Host, port, username and password come from the local .env file. -->
+        <env name="DB_CONNECTION" value="pgsql" force="true"/>
+        <env name="DB_DATABASE" value="sales_rep_tracker_test" force="true"/>
+        <env name="DB_URL" value="" force="true"/>
         <env name="MAIL_MAILER" value="array"/>
         <env name="QUEUE_CONNECTION" value="sync"/>
         <env name="SESSION_DRIVER" value="array"/>
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
-        <env name="TRACKING_TIMEZONE" value="Asia/Colombo"/>
-        <env name="TRACKING_SHIFT_START" value="09:00"/>
-        <env name="TRACKING_SHIFT_END" value="17:00"/>
-        <env name="TRACKING_STOP_RADIUS_METERS" value="50"/>
-        <env name="TRACKING_STOP_MIN_DURATION_MINUTES" value="15"/>
-        <env name="TRACKING_MAX_ACCURACY_METERS" value="100"/>
-        <env name="TRACKING_ZONE_MAX_GAP_MINUTES" value="10"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
     </php>
 </phpunit>
